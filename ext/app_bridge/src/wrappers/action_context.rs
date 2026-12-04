@@ -88,15 +88,11 @@ impl TryConvert for RActionContext {
         let connection_val: Value = val.funcall("connection", ())?;
         let serialized_input: String = val.funcall("serialized_input", ())?;
         let action_id: String = val.funcall("action_id", ())?;
-        let reference_object = if val.funcall("respond_to?", ("reference_object",))? {
-            let reference_object_val: Value = val.funcall("reference_object", ())?;
-            if reference_object_val.is_nil() {
-                None
-            } else {
-                Some(Self::parse_reference_object(reference_object_val)?)
-            }
-        } else {
-            None
+        let reference_object = match val.check_funcall::<_, _, Value>("reference_object", ()) {
+            None => None,
+            Some(Ok(value)) if value.is_nil() => None,
+            Some(Ok(value)) => Some(Self::parse_reference_object(value)?),
+            Some(Err(err)) => return Err(err),
         };
 
         if connection_val.is_nil() {

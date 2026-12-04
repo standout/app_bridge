@@ -1,7 +1,9 @@
 # frozen_string_literal: true
 
 require_relative "app_bridge/version"
+require_relative "app_bridge/json_schema_validator"
 require_relative "app_bridge/connection_config_validator"
+require_relative "app_bridge/trigger_now_config_validator"
 require_relative "app_bridge/app"
 require_relative "app_bridge/file_processor"
 
@@ -9,6 +11,7 @@ require_relative "app_bridge/file_processor"
 module AppBridge
   class Error < StandardError; end
   class ConnectionConfigError < Error; end
+  class TriggerNowConfigError < Error; end
   class TimeoutError < Error; end
   class TooManyEventsError < Error; end
   class StoreTooLargeError < Error; end

@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:standout:schemas:trigger-now-config:1",
+  "title": "Trigger Now Config",
+  "description": "Per-trigger metadata returned by triggers.trigger-now-config(trigger-id). A JSON Schema Draft 2020-12 object schema for optional one-shot \"trigger now\" fields (same grain as input/output-schema). Return {} when unused. Invalid or missing config is ignored by the platform. Supported property types (platform UI + validation): string, boolean, integer, number. Optional string formats: date (YYYY-MM-DD) and date-time. Nested object/array properties are rejected by this schema and ignored by the platform. At runtime, TriggerContext.trigger-now-input is JSON whose keys match these properties; date-time values are always UTC RFC 3339 (e.g. 2026-03-15T13:30:00Z) — the platform converts the user's local datetime before calling the connector.",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "const": "https://json-schema.org/draft/2020-12/schema"
+    },
+    "$id": {
+      "type": "string"
+    },
+    "title": {
+      "type": "string"
+    },
+    "description": {
+      "type": "string"
+    },
+    "type": {
+      "const": "object"
+    },
+    "additionalProperties": {
+      "type": "boolean"
+    },
+    "required": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "properties": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "description": "Scalar trigger-now field only. type is required and must be string, boolean, integer, or number. format date/date-time applies to string fields. Object and array are not allowed (including via anyOf/oneOf without type). Runtime date-time values arrive as UTC RFC 3339.",
+        "required": ["type"],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": ["string", "boolean", "integer", "number"],
+            "description": "Required for a usable field. Use string + format date-time for timestamps."
+          },
+          "format": {
+            "type": "string",
+            "enum": ["date", "date-time"],
+            "description": "Only for type string. date-time values are delivered to the connector as UTC RFC 3339."
+          },
+          "title": { "type": "string" },
+          "description": { "type": "string" },
+          "default": true,
+          "enum": {
+            "type": "array",
+            "items": {
+              "type": ["string", "boolean", "integer", "number"]
+            }
+          }
+        },
+        "additionalProperties": true
+      }
+    }
+  },
+  "additionalProperties": false
+}

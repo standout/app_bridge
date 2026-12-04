@@ -1,4 +1,4 @@
-use crate::component::{v3, v4, v4_1, v5, v6};
+use crate::component::{v3, v4, v4_1, v5, v6, v7};
 use crate::component::v4::standout::app::http::Request;
 use crate::tls_client;
 use reqwest::blocking::Client;
@@ -80,6 +80,7 @@ impl_host_for_version!(v4);
 impl_host_for_version!(v4_1);
 impl_host_for_version!(v5);
 impl_host_for_version!(v6);
+impl_host_for_version!(v7);
 
 // ============================================================================
 // WASI implementations
