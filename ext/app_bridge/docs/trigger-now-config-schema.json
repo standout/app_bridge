@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:standout:schemas:trigger-now-config:1",
+  "title": "Trigger Now Config",
+  "description": "Per-trigger metadata returned by triggers.trigger-now-config(trigger-id). A JSON Schema Draft 2020-12 object schema for optional one-shot \"trigger now\" fields (same grain as input/output-schema). Filled values are passed as TriggerContext.trigger-now-input JSON. Return {} when unused. Extensible: add new properties over time. Invalid or missing config is ignored by the platform. The platform converts properties via SchemaToManifest for the trigger-now form.",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "const": "https://json-schema.org/draft/2020-12/schema"
+    },
+    "$id": {
+      "type": "string"
+    },
+    "title": {
+      "type": "string"
+    },
+    "description": {
+      "type": "string"
+    },
+    "type": {
+      "const": "object"
+    },
+    "additionalProperties": {
+      "type": "boolean"
+    },
+    "required": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "properties": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "description": "JSON Schema Draft 2020-12 property schema. Converted to a manifest form field by the platform."
+      }
+    }
+  },
+  "additionalProperties": false
+}

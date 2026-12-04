@@ -46,7 +46,7 @@ module AppBridge
   end
 
   class TriggerContext
-    def self.new: (String, Connection, String, String) -> TriggerContext
+    def self.new: (String, Connection, String, String, ?String?) -> TriggerContext
 
     def trigger_id: () -> String
 
@@ -55,6 +55,8 @@ module AppBridge
     def store: () -> String
 
     def serialized_input: () -> String
+
+    def trigger_now_input: () -> String?
   end
 
   class ActionContext

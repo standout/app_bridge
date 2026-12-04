@@ -1,4 +1,5 @@
-use crate::component::v6::{self, standout::app::types::{ActionSchemaContext, TriggerSchemaContext, SchemaResponse}};
+use crate::component::v6;
+use crate::component::v7;
 use super::connection::RConnection;
 use magnus::{Error, TryConvert, Value};
 use std::cell::RefCell;
@@ -15,6 +16,55 @@ use super::{
     trigger_context::RTriggerContext,
     trigger_response::RTriggerResponse,
 };
+
+/// Canonical schema-response status shared by WIT v6/v7 (identical variants).
+enum SchemaStatus {
+    Complete(String),
+    Partial(String),
+    ConnectionRequired,
+}
+
+impl SchemaStatus {
+    fn into_tuple(self) -> (String, Option<String>) {
+        match self {
+            Self::Complete(json) => ("complete".into(), Some(json)),
+            Self::Partial(json) => ("partial".into(), Some(json)),
+            Self::ConnectionRequired => ("connection_required".into(), None),
+        }
+    }
+}
+
+macro_rules! impl_from_schema_response {
+    ($v:ident) => {
+        impl From<$v::standout::app::types::SchemaResponse> for SchemaStatus {
+            fn from(response: $v::standout::app::types::SchemaResponse) -> Self {
+                use $v::standout::app::types::SchemaResponse as R;
+                match response {
+                    R::Complete(json) => Self::Complete(json),
+                    R::Partial(json) => Self::Partial(json),
+                    R::ConnectionRequired => Self::ConnectionRequired,
+                }
+            }
+        }
+    };
+}
+
+impl_from_schema_response!(v6);
+impl_from_schema_response!(v7);
+
+macro_rules! call_wit_schema {
+    ($app:expr, $iface:ident, $store:expr, $ctx:expr, $output:expr) => {{
+        let iface = $app.$iface();
+        let response = if $output {
+            iface.call_output_schema($store, &$ctx)
+        } else {
+            iface.call_input_schema($store, &$ctx)
+        }
+        .map_err(|err| runtime_error(err.to_string()))?
+        .map_err(AppError::from)?;
+        Ok(SchemaStatus::from(response).into_tuple())
+    }};
+}
 
 #[derive(Default)]
 pub struct RApp {
@@ -51,6 +101,17 @@ impl MutRApp {
         }
     }
 
+    pub fn trigger_now_config_supported(&self) -> Result<bool, Error> {
+        let binding = self.0.borrow();
+        let instance = binding.instance.borrow();
+
+        if let Some(instance) = &*instance {
+            Ok(instance.trigger_now_config_supported())
+        } else {
+            Err(runtime_error("App not initialized"))
+        }
+    }
+
     pub fn connection_config(&self) -> Result<String, Error> {
         let binding = self.0.borrow();
         let mut instance = binding.instance.borrow_mut();
@@ -69,6 +130,30 @@ impl MutRApp {
             instance.call_connection_config(store).map_err(|err| {
                 runtime_error(format!("Failed to read connection-config: {err}"))
             })
+        } else {
+            Err(AppError {
+                code: ErrorCode::InternalError,
+                message: "App instance couldn't be initialized".to_string(),
+            }
+            .into())
+        }
+    }
+
+    pub fn trigger_now_config(&self, trigger_id: String) -> Result<String, Error> {
+        let binding = self.0.borrow();
+        let mut instance = binding.instance.borrow_mut();
+        let mut store = binding.store.borrow_mut();
+
+        if let (Some(instance), Some(store)) = (&mut *instance, &mut *store) {
+            if !instance.trigger_now_config_supported() {
+                return Ok("{}".to_string());
+            }
+
+            instance
+                .call_trigger_now_config(store, &trigger_id)
+                .map_err(|err| {
+                    runtime_error(format!("Failed to read trigger-now-config: {err}"))
+                })
         } else {
             Err(AppError {
                 code: ErrorCode::InternalError,
@@ -130,32 +215,6 @@ impl MutRApp {
         }
     }
 
-    fn read_v6_schema(
-        &self,
-        read: impl FnOnce(
-            &v6::Bridge,
-            &mut Store<AppState>,
-        ) -> wasmtime::Result<
-            Result<SchemaResponse, v6::standout::app::types::AppError>,
-        >,
-    ) -> Result<(String, Option<String>), Error> {
-        let binding = self.0.borrow();
-        let instance = binding.instance.borrow();
-        let mut store = binding.store.borrow_mut();
-        let (Some(BridgeWrapper::V6(app)), Some(store)) = (instance.as_ref(), store.as_mut())
-        else {
-            return Err(runtime_error("Expected a WIT v6 component"));
-        };
-        let response = read(app, store)
-            .map_err(|err| runtime_error(err.to_string()))?
-            .map_err(AppError::from)?;
-        Ok(match response {
-            SchemaResponse::Complete(json) => ("complete".into(), Some(json)),
-            SchemaResponse::Partial(json) => ("partial".into(), Some(json)),
-            SchemaResponse::ConnectionRequired => ("connection_required".into(), None),
-        })
-    }
-
     pub fn action_schema_result(
         &self,
         output: bool,
@@ -167,20 +226,36 @@ impl MutRApp {
         let reference = reference
             .map(RActionContext::parse_reference_object)
             .transpose()?;
-        let ctx = ActionSchemaContext {
-            action_id,
-            connection: connection.map(|c| (&c.inner).into()),
-            serialized_input,
-            reference_object: reference.as_ref().map(Into::into),
+        let binding = self.0.borrow();
+        let instance = binding.instance.borrow();
+        let mut store = binding.store.borrow_mut();
+        let (Some(instance), Some(store)) = (instance.as_ref(), store.as_mut()) else {
+            return Err(runtime_error("App instance couldn't be initialized"));
         };
-        self.read_v6_schema(|app, store| {
-            let actions = app.standout_app_actions();
-            if output {
-                actions.call_output_schema(store, &ctx)
-            } else {
-                actions.call_input_schema(store, &ctx)
+
+        match instance {
+            BridgeWrapper::V6(app) => {
+                let ctx = v6::standout::app::types::ActionSchemaContext {
+                    action_id,
+                    connection: connection.map(|c| (&c.inner).into()),
+                    serialized_input,
+                    reference_object: reference.as_ref().map(Into::into),
+                };
+                call_wit_schema!(app, standout_app_actions, store, ctx, output)
             }
-        })
+            BridgeWrapper::V7(app) => {
+                let ctx = v7::standout::app::types::ActionSchemaContext {
+                    action_id,
+                    connection: connection.map(|c| (&c.inner).into()),
+                    serialized_input,
+                    reference_object: reference.as_ref().map(Into::into),
+                };
+                call_wit_schema!(app, standout_app_actions, store, ctx, output)
+            }
+            _ => Err(runtime_error(
+                "schema_result requires a WIT v6 or v7 component",
+            )),
+        }
     }
 
     pub fn trigger_schema_result(
@@ -189,22 +264,39 @@ impl MutRApp {
         trigger_id: String,
         connection: Option<RConnection>,
         serialized_input: String,
-        store: String,
+        store_value: String,
     ) -> Result<(String, Option<String>), Error> {
-        let ctx = TriggerSchemaContext {
-            trigger_id,
-            connection: connection.map(|c| (&c.inner).into()),
-            serialized_input,
-            store,
+        let binding = self.0.borrow();
+        let instance = binding.instance.borrow();
+        let mut store = binding.store.borrow_mut();
+        let (Some(instance), Some(store)) = (instance.as_ref(), store.as_mut()) else {
+            return Err(runtime_error("App instance couldn't be initialized"));
         };
-        self.read_v6_schema(|app, store| {
-            let triggers = app.standout_app_triggers();
-            if output {
-                triggers.call_output_schema(store, &ctx)
-            } else {
-                triggers.call_input_schema(store, &ctx)
+
+        match instance {
+            BridgeWrapper::V6(app) => {
+                let ctx = v6::standout::app::types::TriggerSchemaContext {
+                    trigger_id,
+                    connection: connection.map(|c| (&c.inner).into()),
+                    serialized_input,
+                    store: store_value,
+                };
+                call_wit_schema!(app, standout_app_triggers, store, ctx, output)
             }
-        })
+            BridgeWrapper::V7(app) => {
+                let ctx = v7::standout::app::types::TriggerSchemaContext {
+                    trigger_id,
+                    connection: connection.map(|c| (&c.inner).into()),
+                    serialized_input,
+                    store: store_value,
+                    trigger_now_input: None,
+                };
+                call_wit_schema!(app, standout_app_triggers, store, ctx, output)
+            }
+            _ => Err(runtime_error(
+                "schema_result requires a WIT v6 or v7 component",
+            )),
+        }
     }
 
     pub fn trigger_input_schema(&self, context: RTriggerContext) -> Result<String, Error> {
