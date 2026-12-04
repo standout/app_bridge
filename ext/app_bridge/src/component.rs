@@ -54,6 +54,12 @@ pub mod v6 {
         world: "bridge",
     });
 }
+pub mod v7 {
+    wasmtime::component::bindgen!({
+        path: "./wit/v7",
+        world: "bridge",
+    });
+}
 
 // ============================================================================
 // Version conversion macro - generates From impls for a version module
@@ -121,9 +127,14 @@ macro_rules! impl_conversions {
             }
         }
 
-        // TriggerContext: canonical → version
+    };
+}
+
+macro_rules! impl_trigger_context_without_trigger_now_input {
+    ($v:ident) => {
         impl From<&TriggerContext> for $v::standout::app::types::TriggerContext {
             fn from(c: &TriggerContext) -> Self {
+                // Existing connectors keep the pre-trigger-now-input record shape.
                 Self {
                     trigger_id: c.trigger_id.clone(),
                     connection: (&c.connection).into(),
@@ -132,7 +143,22 @@ macro_rules! impl_conversions {
                 }
             }
         }
+    };
+}
 
+macro_rules! impl_trigger_context_with_trigger_now_input {
+    ($v:ident) => {
+        impl From<&TriggerContext> for $v::standout::app::types::TriggerContext {
+            fn from(c: &TriggerContext) -> Self {
+                Self {
+                    trigger_id: c.trigger_id.clone(),
+                    connection: (&c.connection).into(),
+                    store: c.store.clone(),
+                    serialized_input: c.serialized_input.clone(),
+                    trigger_now_input: c.trigger_now_input.clone(),
+                }
+            }
+        }
     };
 }
 
@@ -204,6 +230,15 @@ impl From<v6::standout::app::types::ReferenceObject> for ReferenceObject {
     }
 }
 
+impl From<v7::standout::app::types::ReferenceObject> for ReferenceObject {
+    fn from(r: v7::standout::app::types::ReferenceObject) -> Self {
+        Self {
+            reference: r.reference,
+            status: r.status,
+        }
+    }
+}
+
 impl From<&ReferenceObject> for v4_1::standout::app::types::ReferenceObject {
     fn from(r: &ReferenceObject) -> Self {
         Self {
@@ -230,6 +265,15 @@ impl From<&ReferenceObject> for v6::standout::app::types::ReferenceObject {
     }
 }
 
+impl From<&ReferenceObject> for v7::standout::app::types::ReferenceObject {
+    fn from(r: &ReferenceObject) -> Self {
+        Self {
+            reference: r.reference.clone(),
+            status: r.status.clone(),
+        }
+    }
+}
+
 impl From<&ActionContext> for v6::standout::app::types::ActionSchemaContext {
     fn from(ctx: &ActionContext) -> Self {
         Self {
@@ -248,13 +292,34 @@ impl From<&TriggerContext> for v6::standout::app::types::TriggerSchemaContext {
     }
 }
 
+impl From<&ActionContext> for v7::standout::app::types::ActionSchemaContext {
+    fn from(ctx: &ActionContext) -> Self {
+        Self {
+            action_id: ctx.action_id.clone(), connection: Some((&ctx.connection).into()),
+            serialized_input: ctx.serialized_input.clone(), reference_object: ctx.reference_object.as_ref().map(Into::into),
+        }
+    }
+}
+
+impl From<&TriggerContext> for v7::standout::app::types::TriggerSchemaContext {
+    fn from(ctx: &TriggerContext) -> Self {
+        Self {
+            trigger_id: ctx.trigger_id.clone(), connection: Some((&ctx.connection).into()),
+            serialized_input: ctx.serialized_input.clone(), store: ctx.store.clone(),
+            trigger_now_input: ctx.trigger_now_input.clone(),
+        }
+    }
+}
+
 // Generate conversions for all supported versions
 impl_error_code_conversion!(v3,);
 impl_conversions!(v3);
+impl_trigger_context_without_trigger_now_input!(v3);
 impl_app_error_conversion!(v3);
 impl_action_context_conversion_basic!(v3);
 impl_error_code_conversion!(v4,);
 impl_conversions!(v4);
+impl_trigger_context_without_trigger_now_input!(v4);
 impl_app_error_conversion!(v4);
 impl_action_context_conversion_basic!(v4);
 impl_error_code_conversion!(
@@ -262,6 +327,7 @@ impl_error_code_conversion!(
     V::RetryWithReference(r) => Self::RetryWithReference(r.into()),
 );
 impl_conversions!(v4_1);
+impl_trigger_context_without_trigger_now_input!(v4_1);
 impl_app_error_conversion!(v4_1);
 impl_action_context_conversion_retry!(v4_1);
 impl_error_code_conversion!(
@@ -269,6 +335,7 @@ impl_error_code_conversion!(
     V::RetryWithReference(r) => Self::RetryWithReference(r.into()),
 );
 impl_conversions!(v5);
+impl_trigger_context_without_trigger_now_input!(v5);
 impl_app_error_conversion!(v5);
 impl_action_context_conversion_retry!(v5);
 impl_error_code_conversion!(
@@ -276,8 +343,17 @@ impl_error_code_conversion!(
     V::RetryWithReference(r) => Self::RetryWithReference(r.into()),
 );
 impl_conversions!(v6);
+impl_trigger_context_without_trigger_now_input!(v6);
 impl_app_error_conversion!(v6);
 impl_action_context_conversion_retry!(v6);
+impl_error_code_conversion!(
+    v7,
+    V::RetryWithReference(r) => Self::RetryWithReference(r.into()),
+);
+impl_conversions!(v7);
+impl_trigger_context_with_trigger_now_input!(v7);
+impl_app_error_conversion!(v7);
+impl_action_context_conversion_retry!(v7);
 
 // ============================================================================
 // BridgeWrapper - unified interface for all component versions
@@ -291,6 +367,7 @@ pub enum BridgeWrapper {
     V4_1(v4_1::Bridge),
     V5(v5::Bridge),
     V6(v6::Bridge),
+    V7(v7::Bridge),
 }
 
 impl BridgeWrapper {
@@ -302,23 +379,28 @@ impl BridgeWrapper {
             BridgeWrapper::V4_1(_) => "4.1.0",
             BridgeWrapper::V5(_) => "5.0.0",
             BridgeWrapper::V6(_) => "6.0.0",
+            BridgeWrapper::V7(_) => "7.0.0",
         }
     }
 
     pub fn connections_supported(&self) -> bool {
-        matches!(self, BridgeWrapper::V5(_) | BridgeWrapper::V6(_))
+        matches!(self, BridgeWrapper::V5(_) | BridgeWrapper::V6(_) | BridgeWrapper::V7(_))
+    }
+
+    pub fn trigger_now_config_supported(&self) -> bool {
+        matches!(self, BridgeWrapper::V7(_))
     }
 }
 
 /// Macro to implement a bridge method that works across all versions.
 /// Each version's result is converted to canonical types.
-macro_rules! v6_schema_or_run {
-    ($b:ident, $store:ident, $ctx:ident, $interface:ident, $method:ident, runtime) => {
+macro_rules! schema_or_run {
+    ($v:ident, $b:ident, $store:ident, $ctx:ident, $interface:ident, $method:ident, runtime) => {
         $b.$interface().$method($store, &$ctx.into())?.map(Into::into).map_err(Into::into)
     };
-    ($b:ident, $store:ident, $ctx:ident, $interface:ident, $method:ident, schema) => {
+    ($v:ident, $b:ident, $store:ident, $ctx:ident, $interface:ident, $method:ident, schema) => {
         $b.$interface().$method($store, &$ctx.into())?.map_err(AppError::from).and_then(|response| {
-            use v6::standout::app::types::SchemaResponse;
+            use $v::standout::app::types::SchemaResponse;
             match response {
                 SchemaResponse::Complete(json) | SchemaResponse::Partial(json) => Ok(json),
                 SchemaResponse::ConnectionRequired => Err(AppError::new(ErrorCode::Misconfigured, "Connection is required")),
@@ -352,6 +434,10 @@ macro_rules! bridge_method {
                     let r = b.$interface().$method(store)?;
                     Ok(r.map_err(Into::into))
                 }
+                BridgeWrapper::V7(b) => {
+                    let r = b.$interface().$method(store)?;
+                    Ok(r.map_err(Into::into))
+                }
             }
         }
     };
@@ -376,7 +462,10 @@ macro_rules! bridge_method {
                     Ok(r.map(Into::into).map_err(Into::into))
                 }
                 BridgeWrapper::V6(b) => {
-                    Ok(v6_schema_or_run!(b, store, ctx, $interface, $method, $mode))
+                    Ok(schema_or_run!(v6, b, store, ctx, $interface, $method, $mode))
+                }
+                BridgeWrapper::V7(b) => {
+                    Ok(schema_or_run!(v7, b, store, ctx, $interface, $method, $mode))
                 }
             }
         }
@@ -402,7 +491,10 @@ macro_rules! bridge_method {
                     Ok(r.map(Into::into).map_err(Into::into))
                 }
                 BridgeWrapper::V6(b) => {
-                    Ok(v6_schema_or_run!(b, store, ctx, $interface, $method, $mode))
+                    Ok(schema_or_run!(v6, b, store, ctx, $interface, $method, $mode))
+                }
+                BridgeWrapper::V7(b) => {
+                    Ok(schema_or_run!(v7, b, store, ctx, $interface, $method, $mode))
                 }
             }
         }
@@ -433,7 +525,24 @@ impl BridgeWrapper {
             BridgeWrapper::V6(b) => {
                 b.standout_app_connections().call_connection_config(store)
             }
+            BridgeWrapper::V7(b) => {
+                b.standout_app_connections().call_connection_config(store)
+            }
             _ => unreachable!("call_connection_config requires connections_supported"),
+        }
+    }
+
+    pub fn call_trigger_now_config(
+        &self,
+        store: &mut Store<AppState>,
+        trigger_id: &str,
+    ) -> Result<String> {
+        match self {
+            BridgeWrapper::V7(b) => {
+                b.standout_app_triggers()
+                    .call_trigger_now_config(store, trigger_id)
+            }
+            _ => unreachable!("call_trigger_now_config requires trigger_now_config_supported"),
         }
     }
 }
@@ -477,6 +586,11 @@ pub fn build_linker(engine: &Engine) -> Result<Linker<AppState>> {
     v6::standout::app::environment::add_to_linker::<AppState, HasSelf<AppState>>(&mut linker, |s| s)?;
     v6::standout::app::file::add_to_linker::<AppState, HasSelf<AppState>>(&mut linker, |s| s)?;
 
+    // v7: http + environment + file (+ optional trigger-now-input)
+    v7::standout::app::http::add_to_linker::<AppState, HasSelf<AppState>>(&mut linker, |s| s)?;
+    v7::standout::app::environment::add_to_linker::<AppState, HasSelf<AppState>>(&mut linker, |s| s)?;
+    v7::standout::app::file::add_to_linker::<AppState, HasSelf<AppState>>(&mut linker, |s| s)?;
+
     Ok(linker)
 }
 
@@ -503,6 +617,10 @@ pub fn app(
     let component = Component::from_file(&engine, &file_path)?;
 
     // Try versions newest-first. When adding vN, insert at the top.
+    if let Ok(instance) = v7::Bridge::instantiate(&mut *store, &component, &linker) {
+        return Ok(BridgeWrapper::V7(instance));
+    }
+
     if let Ok(instance) = v6::Bridge::instantiate(&mut *store, &component, &linker) {
         return Ok(BridgeWrapper::V6(instance));
     }
@@ -528,6 +646,6 @@ pub fn app(
     }
 
     Err(wasmtime::Error::msg(
-        "Failed to instantiate component: no compatible WIT version found (tried v6, v5, v4.1, v4, v3)",
+        "Failed to instantiate component: no compatible WIT version found (tried v7, v6, v5, v4.1, v4, v3)",
     ))
 }

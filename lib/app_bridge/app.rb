@@ -2,10 +2,13 @@
 
 require "json"
 require "timeout"
+require_relative "app/schema"
 
 module AppBridge
   # An app that can be used to fetch events and execute actions.
   class App
+    include Schema
+
     def initialize(component_path, environment_variables: {})
       @component_path = component_path
       @environment_variables = environment_variables
@@ -60,35 +63,23 @@ module AppBridge
       json
     end
 
+    def trigger_now_config_supported?
+      _rust_trigger_now_config_supported?
+    end
+
+    # Per-trigger trigger-now-config JSON (same grain as input/output schema).
+    # Missing/unsupported WIT returns "{}". Invalid JSON raises TriggerNowConfigError;
+    # callers that must not fail should rescue.
+    def trigger_now_config(trigger_id)
+      return "{}" unless trigger_now_config_supported?
+
+      json = _rust_trigger_now_config(trigger_id.to_s)
+      json = "{}" if json.nil? || json.to_s.strip.empty?
+      TriggerNowConfigValidator.validate!(json)
+      json
+    end
+
     private
-
-    def action_schema_result(direction, key, connection, input: "{}", reference_object: nil)
-      if wit_version == "6.0.0"
-        return _action_schema_result(direction == :output, key, connection, input,
-                                     reference_object)
-      end
-      legacy_schema(connection) do |credential|
-        context = ActionContext.new(key, credential, input, reference_object)
-        public_send("action_#{direction}_schema", context)
-      end
-    end
-
-    def trigger_schema_result(direction, key, connection, input: "{}", store: "")
-      return _trigger_schema_result(direction == :output, key, connection, input, store) if wit_version == "6.0.0"
-
-      legacy_schema(connection) do |credential|
-        context = TriggerContext.new(key, credential, store, input)
-        public_send("trigger_#{direction}_schema", context)
-      end
-    end
-
-    def legacy_schema(connection)
-      ["complete", yield(connection || Connection.new("", "", "{}"))]
-    rescue AppBridge::Error, RuntimeError
-      raise if connection
-
-      ["connection_required", nil]
-    end
 
     def validate_number_of_events!(events)
       return if events.size <= 100
