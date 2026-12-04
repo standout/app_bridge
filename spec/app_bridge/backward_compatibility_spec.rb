@@ -71,6 +71,15 @@ RSpec.describe "Backward Compatibility" do
         data = JSON.parse(response.events.first.serialized_data)
         expect(data["message"]).to eq("Hello from v3 connector")
       end
+
+      it "accepts duck-typed contexts that omit trigger_now_input" do
+        duck = Struct.new(:trigger_id, :connection, :store, :serialized_input).new(
+          "simple-trigger", connection, "{}", "{}"
+        )
+
+        response = app.fetch_events(duck)
+        expect(response.events.length).to eq(1)
+      end
     end
   end
 

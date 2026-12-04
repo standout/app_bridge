@@ -67,6 +67,7 @@ pub struct TriggerContext {
     pub connection: Connection,
     pub store: String,
     pub serialized_input: String,
+    pub trigger_now_input: Option<String>,
 }
 
 #[derive(Debug, Clone)]
