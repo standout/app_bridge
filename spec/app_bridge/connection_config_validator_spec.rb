@@ -163,5 +163,64 @@ RSpec.describe AppBridge::ConnectionConfigValidator do
 
       expect { described_class.validate!(object_storage_config) }.not_to raise_error
     end
+
+    it "accepts a valid nested connection_schema" do
+      config = valid_config.merge(
+        connection_schema: {
+          type: "object",
+          properties: {
+            tenant: { type: "string" }
+          },
+          required: ["tenant"]
+        }
+      )
+
+      expect { described_class.validate!(config) }.not_to raise_error
+    end
+
+    it "raises ConnectionConfigError when connection_schema is not valid Draft 2020-12" do
+      invalid = valid_config.merge(
+        connection_schema: {
+          type: "object",
+          properties: {
+            tenant: { type: 42 }
+          }
+        }
+      )
+
+      expect { described_class.validate!(invalid) }
+        .to raise_error(AppBridge::ConnectionConfigError, %r{connection_schema/properties/tenant/type})
+    end
+
+    it "raises ConnectionConfigError when a strategy connection_schema is invalid" do
+      invalid = valid_config.merge(
+        strategies: [
+          {
+            id: "default",
+            type: "api_key",
+            storage: %w[api_key],
+            connection_schema: {
+              type: "object",
+              properties: {
+                api_key: { type: 42 }
+              }
+            }
+          }
+        ]
+      )
+
+      expect { described_class.validate!(invalid) }
+        .to raise_error(
+          AppBridge::ConnectionConfigError,
+          %r{strategies/0/connection_schema/properties/api_key/type}
+        )
+    end
+
+    it "raises ConnectionConfigError for JSON string non-object roots without TypeError" do
+      expect { described_class.validate!("[]") }
+        .to raise_error(AppBridge::ConnectionConfigError, /must be a JSON object/)
+      expect { described_class.validate!("null") }
+        .to raise_error(AppBridge::ConnectionConfigError, /must be a JSON object/)
+    end
   end
 end
