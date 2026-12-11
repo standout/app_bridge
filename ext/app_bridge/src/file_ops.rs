@@ -1,5 +1,6 @@
 use crate::app_state::AppState;
 use crate::component::{v4, v4_1, v5, v6};
+use crate::net_guard::{check_url, DestinationPolicy};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 
 /// Detects the type of input string
@@ -141,9 +142,12 @@ fn urlencoding_decode(input: &str) -> Result<Vec<u8>, String> {
 /// Fetches content from a URL with optional headers
 fn fetch_url(
     client: &reqwest::blocking::Client,
+    policy: DestinationPolicy,
     url: &str,
     headers: Option<&Vec<(String, String)>>,
 ) -> Result<(Vec<u8>, Option<String>, Option<String>), NormalizeError> {
+    check_url(policy, url)
+        .map_err(|e| NormalizeError::FetchFailed(format!("Request failed: {}", e)))?;
     let mut request = client.get(url);
 
     // Add custom headers if provided
@@ -187,6 +191,7 @@ fn fetch_url(
 
 fn normalize_file(
     client: &std::sync::Arc<std::sync::Mutex<reqwest::blocking::Client>>,
+    policy: DestinationPolicy,
     source: &str,
     headers: Option<&Vec<(String, String)>>,
     filename: Option<String>,
@@ -194,7 +199,7 @@ fn normalize_file(
     let (bytes, content_type, url_filename) = match detect_input_type(source) {
         InputType::Url => {
             let client = client.lock().unwrap();
-            fetch_url(&client, source, headers)?
+            fetch_url(&client, policy, source.trim(), headers)?
         }
         InputType::DataUri => {
             let (ct, bytes) = parse_data_uri(source)?;
@@ -234,7 +239,7 @@ macro_rules! impl_file_host {
                 headers: Option<Vec<(String, String)>>,
                 filename: Option<String>,
             ) -> Result<$v::standout::app::file::FileData, $v::standout::app::file::FileError> {
-                match normalize_file(&self.client, &source, headers.as_ref(), filename) {
+                match normalize_file(&self.client, self.destination_policy, &source, headers.as_ref(), filename) {
                     Ok((base64, content_type, filename)) => Ok($v::standout::app::file::FileData {
                         base64,
                         content_type,
