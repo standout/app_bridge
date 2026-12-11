@@ -6,6 +6,8 @@ require "timeout"
 module AppBridge
   # An app that can be used to fetch events and execute actions.
   class App
+    MAX_PAYLOAD_BYTES = 64 * 1024
+
     def initialize(component_path, environment_variables: {})
       @component_path = component_path
       @environment_variables = environment_variables
@@ -28,8 +30,10 @@ module AppBridge
     def fetch_events(context)
       response = request_events_with_timeout(context)
 
-      validate_number_of_events!(response.events)
-      validate_store_size!(response.store)
+      events = response.events
+      validate_number_of_events!(events)
+      events.each { |event| validate_payload_size!(event.serialized_data, EventTooLargeError, "Event") }
+      validate_payload_size!(response.store, StoreTooLargeError, "Store")
 
       response
     end
@@ -37,10 +41,15 @@ module AppBridge
     def execute_action(context)
       response = request_action_with_timeout(context)
 
-      # Process files: find file-output fields in schema and replace with blob IDs
-      processed_output = process_files(response.serialized_output, context)
+      # The output must be read once and measured before it is parsed or any
+      # file in it is uploaded, otherwise file replacement hides its real size.
+      serialized_output = response.serialized_output
+      validate_payload_size!(serialized_output, ActionResponseTooLargeError, "Action response")
 
-      validate_action_response_size!(processed_output)
+      # Process files: find file-output fields in schema and replace with blob IDs
+      processed_output = process_files(serialized_output, context)
+
+      validate_payload_size!(processed_output, ActionResponseTooLargeError, "Action response")
 
       # Return new response with processed output
       response.with_output(processed_output)
@@ -96,16 +105,10 @@ module AppBridge
       raise TooManyEventsError, "Maximum 100 events allowed"
     end
 
-    def validate_store_size!(store)
-      return if store.size <= 64 * 1024
+    def validate_payload_size!(payload, error_class, label)
+      return if payload.bytesize <= MAX_PAYLOAD_BYTES
 
-      raise StoreTooLargeError, "Store size exceeds 64 kB limit"
-    end
-
-    def validate_action_response_size!(serialized_output)
-      return if serialized_output.size <= 64 * 1024
-
-      raise ActionResponseTooLargeError, "Action response size exceeds 64 kB limit"
+      raise error_class, "#{label} size exceeds 64 kB limit"
     end
 
     def request_action_with_timeout(context)
