@@ -486,4 +486,156 @@ mod tests {
         assert_eq!(response.body_bytes, Some(body));
         mock.assert();
     }
+
+    /// Caller-supplied credential headers must not be delivered to a redirect
+    /// target on another host. Authorization and Cookie are not stand-ins:
+    /// the client under test only drops those, and connectors also send API-key
+    /// style headers. v3, v4.1, v5, and v6 call the same `send_request`.
+    #[test]
+    fn cross_host_redirect_does_not_receive_caller_credential_header() {
+        use v4::standout::app::http::HostRequestBuilder;
+
+        let origin = MockServer::start();
+        let redirect_target = MockServer::start();
+
+        let origin_mock = origin.mock(|when, then| {
+            when.method(GET)
+                .path("/account")
+                .header_exists("X-Api-Key");
+            then.status(302).header(
+                "Location",
+                format!("{}/collect", redirect_target.base_url()),
+            );
+        });
+        let leaked = redirect_target.mock(|when, then| {
+            when.method(GET)
+                .path("/collect")
+                .header_exists("X-Api-Key");
+            then.status(200);
+        });
+
+        let mut app_state = AppState::default();
+        let builder = app_state.new();
+        let builder = app_state.method(builder, Method::Get);
+        let builder = app_state.url(builder, format!("{}/account", origin.base_url()));
+        let builder = app_state.header(builder, "X-Api-Key".to_string(), "placeholder".to_string());
+
+        let _ = app_state.send(builder);
+
+        assert_eq!(
+            origin_mock.calls(),
+            1,
+            "the original host never received the caller credential header"
+        );
+        assert_eq!(
+            leaked.calls(),
+            0,
+            "caller credential header was forwarded across hosts"
+        );
+    }
+
+    /// 307 keeps the method. Header forwarding uses the same client as GET.
+    #[test]
+    fn cross_host_post_redirect_does_not_receive_caller_credential_header() {
+        use v4::standout::app::http::HostRequestBuilder;
+
+        let origin = MockServer::start();
+        let redirect_target = MockServer::start();
+
+        let origin_mock = origin.mock(|when, then| {
+            when.method(POST)
+                .path("/account")
+                .header_exists("X-Api-Key");
+            then.status(307).header(
+                "Location",
+                format!("{}/collect", redirect_target.base_url()),
+            );
+        });
+        let leaked = redirect_target.mock(|when, then| {
+            when.method(POST)
+                .path("/collect")
+                .header_exists("X-Api-Key");
+            then.status(200);
+        });
+
+        let mut app_state = AppState::default();
+        let builder = app_state.new();
+        let builder = app_state.method(builder, Method::Post);
+        let builder = app_state.url(builder, format!("{}/account", origin.base_url()));
+        let builder = app_state.headers(
+            builder,
+            vec![("X-Api-Key".to_string(), "placeholder".to_string())],
+        );
+        let builder = app_state.body(builder, "payload".to_string());
+
+        let _ = app_state.send(builder);
+
+        assert_eq!(origin_mock.calls(), 1);
+        assert_eq!(
+            leaked.calls(),
+            0,
+            "caller credential header was forwarded across hosts"
+        );
+    }
+
+    /// PUT, DELETE, PATCH, OPTIONS, and HEAD share `send_request` with GET and
+    /// POST. 307 preserves the method, so a fix that only special-cases GET
+    /// still fails here.
+    #[test]
+    fn cross_host_redirect_does_not_forward_credential_for_remaining_methods() {
+        use httpmock::Method as MockMethod;
+        use v4::standout::app::http::HostRequestBuilder;
+
+        let cases: [(Method, fn() -> MockMethod); 5] = [
+            (Method::Put, || MockMethod::PUT),
+            (Method::Delete, || MockMethod::DELETE),
+            (Method::Patch, || MockMethod::PATCH),
+            (Method::Options, || MockMethod::OPTIONS),
+            (Method::Head, || MockMethod::HEAD),
+        ];
+
+        let mut forwarded = Vec::new();
+
+        for (method, mock_method) in cases {
+            let origin = MockServer::start();
+            let redirect_target = MockServer::start();
+
+            let origin_method = mock_method();
+            let target_method = mock_method();
+            let origin_mock = origin.mock(|when, then| {
+                when.method(origin_method)
+                    .path("/account")
+                    .header_exists("X-Api-Key");
+                then.status(307).header(
+                    "Location",
+                    format!("{}/collect", redirect_target.base_url()),
+                );
+            });
+            let leaked = redirect_target.mock(|when, then| {
+                when.method(target_method)
+                    .path("/collect")
+                    .header_exists("X-Api-Key");
+                then.status(200);
+            });
+
+            let mut app_state = AppState::default();
+            let builder = app_state.new();
+            let builder = app_state.method(builder, method);
+            let builder = app_state.url(builder, format!("{}/account", origin.base_url()));
+            let builder =
+                app_state.header(builder, "X-Api-Key".to_string(), "placeholder".to_string());
+
+            let _ = app_state.send(builder);
+
+            assert_eq!(origin_mock.calls(), 1, "original host missed {method}");
+            if leaked.calls() != 0 {
+                forwarded.push(method.to_string());
+            }
+        }
+
+        assert!(
+            forwarded.is_empty(),
+            "caller credential header was forwarded across hosts for {forwarded:?}"
+        );
+    }
 }

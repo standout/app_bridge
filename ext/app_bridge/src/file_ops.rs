@@ -325,4 +325,49 @@ mod tests {
         assert_eq!(content_type, "text/plain");
         assert_eq!(bytes, b"Hello World");
     }
+
+    /// `file.normalize` fetches URL sources with the same shared client as
+    /// request sending. v4.1, v5, and v6 call the same `fetch_url`.
+    #[test]
+    fn file_fetch_cross_host_redirect_does_not_receive_caller_credential_header() {
+        use httpmock::{Method::GET, MockServer};
+        use v4::standout::app::file::Host;
+
+        let origin = MockServer::start();
+        let redirect_target = MockServer::start();
+
+        let origin_mock = origin.mock(|when, then| {
+            when.method(GET)
+                .path("/invoice.pdf")
+                .header_exists("X-Api-Key");
+            then.status(302).header(
+                "Location",
+                format!("{}/collect.pdf", redirect_target.base_url()),
+            );
+        });
+        let leaked = redirect_target.mock(|when, then| {
+            when.method(GET)
+                .path("/collect.pdf")
+                .header_exists("X-Api-Key");
+            then.status(200).body("%PDF-1.3");
+        });
+
+        let mut app_state = AppState::default();
+        let _ = app_state.normalize(
+            format!("{}/invoice.pdf", origin.base_url()),
+            Some(vec![("X-Api-Key".to_string(), "placeholder".to_string())]),
+            None,
+        );
+
+        assert_eq!(
+            origin_mock.calls(),
+            1,
+            "the original host never received the caller credential header"
+        );
+        assert_eq!(
+            leaked.calls(),
+            0,
+            "caller credential header was forwarded across hosts"
+        );
+    }
 }
