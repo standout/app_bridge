@@ -6,6 +6,9 @@ mod file_ops;
 mod request_builder;
 mod types;
 
+#[cfg(test)]
+mod download_limits;
+
 mod wrappers;
 use wrappers::connection::RConnection;
 use wrappers::trigger_context::RTriggerContext;
