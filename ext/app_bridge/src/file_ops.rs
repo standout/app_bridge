@@ -1,5 +1,6 @@
 use crate::app_state::AppState;
 use crate::component::{v4, v4_1, v5, v6};
+use crate::http_client;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 
 /// Detects the type of input string
@@ -144,17 +145,8 @@ fn fetch_url(
     url: &str,
     headers: Option<&Vec<(String, String)>>,
 ) -> Result<(Vec<u8>, Option<String>, Option<String>), NormalizeError> {
-    let mut request = client.get(url);
-
-    // Add custom headers if provided
-    if let Some(hdrs) = headers {
-        for (key, value) in hdrs {
-            request = request.header(key, value);
-        }
-    }
-
-    let response = request
-        .send()
+    let headers = headers.map(Vec::as_slice).unwrap_or_default();
+    let response = http_client::send(client, reqwest::Method::GET, url, headers, None)
         .map_err(|e| NormalizeError::FetchFailed(format!("Request failed: {}", e)))?;
 
     if !response.status().is_success() {

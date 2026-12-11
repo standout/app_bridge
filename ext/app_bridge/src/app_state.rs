@@ -1,5 +1,6 @@
 use crate::component::{v3, v4, v4_1, v5, v6};
 use crate::component::v4::standout::app::http::Request;
+use crate::http_client;
 use reqwest::blocking::Client;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -22,7 +23,7 @@ impl AppState {
         Self {
             ctx,
             table: ResourceTable::new(),
-            client: Arc::new(Mutex::new(Client::new())),
+            client: Arc::new(Mutex::new(http_client::new_client())),
             request_list: HashMap::new(),
             request_body_bytes: HashMap::new(),
             next_request_id: 0,
