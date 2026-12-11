@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "inject_start"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "inject_start"
+path = "src/main.rs"
+
+[dependencies]
+wasm-encoder = { version = "0.241", features = ["wasmparser"] }
+wasmparser = "0.241"
