@@ -1,6 +1,7 @@
 use crate::app_state::AppState;
 use crate::component::{v3, v4, v4_1, v5, v6};
 use crate::component::v4::standout::app::http::{Method, Request, RequestError};
+use crate::http_client;
 use reqwest::Method as ReqwestMethod;
 use std::result::Result::Ok;
 use wasmtime::component::Resource;
@@ -300,18 +301,18 @@ fn send_request(
     body_bytes: Option<&[u8]>,
 ) -> Result<Response, RequestError> {
     let client = client.lock().unwrap();
-    let mut builder = client.request(request.method.clone().into(), &request.url);
-
-    for (key, value) in &request.headers {
-        builder = builder.header(key, value);
-    }
-    builder = if let Some(bytes) = body_bytes {
-        builder.body(bytes.to_vec())
-    } else {
-        builder.body(request.body.clone())
+    let body = match body_bytes {
+        Some(bytes) => bytes.to_vec(),
+        None => request.body.clone().into_bytes(),
     };
 
-    match builder.send() {
+    match http_client::send(
+        &client,
+        request.method.clone().into(),
+        &request.url,
+        &request.headers,
+        Some(body),
+    ) {
         Ok(resp) => {
             let status = resp.status().as_u16();
             let headers = resp
