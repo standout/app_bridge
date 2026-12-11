@@ -1,6 +1,8 @@
 use crate::app_state::AppState;
 use crate::component::{v4, v4_1, v5, v6};
+use crate::http_limits::read_body;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use std::time::Instant;
 
 /// Detects the type of input string
 enum InputType {
@@ -144,6 +146,7 @@ fn fetch_url(
     url: &str,
     headers: Option<&Vec<(String, String)>>,
 ) -> Result<(Vec<u8>, Option<String>, Option<String>), NormalizeError> {
+    let started = Instant::now();
     let mut request = client.get(url);
 
     // Add custom headers if provided
@@ -173,10 +176,7 @@ fn fetch_url(
 
     let filename = filename_from_url(url);
 
-    let bytes = response
-        .bytes()
-        .map_err(|e| NormalizeError::FetchFailed(format!("Failed to read response body: {}", e)))?
-        .to_vec();
+    let bytes = read_body(response, started).map_err(NormalizeError::FetchFailed)?;
 
     Ok((bytes, content_type, filename))
 }
@@ -193,7 +193,7 @@ fn normalize_file(
 ) -> Result<(String, String, String), NormalizeError> {
     let (bytes, content_type, url_filename) = match detect_input_type(source) {
         InputType::Url => {
-            let client = client.lock().unwrap();
+            let client = client.lock().unwrap().clone();
             fetch_url(&client, source, headers)?
         }
         InputType::DataUri => {

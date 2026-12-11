@@ -3,6 +3,7 @@ mod app_state;
 mod component;
 mod error_mapping;
 mod file_ops;
+mod http_limits;
 mod request_builder;
 mod types;
 

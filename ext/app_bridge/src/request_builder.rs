@@ -1,8 +1,10 @@
 use crate::app_state::AppState;
 use crate::component::{v3, v4, v4_1, v5, v6};
 use crate::component::v4::standout::app::http::{Method, Request, RequestError};
+use crate::http_limits::read_body;
 use reqwest::Method as ReqwestMethod;
 use std::result::Result::Ok;
+use std::time::Instant;
 use wasmtime::component::Resource;
 
 // ============================================================================
@@ -299,7 +301,8 @@ fn send_request(
     request: &Request,
     body_bytes: Option<&[u8]>,
 ) -> Result<Response, RequestError> {
-    let client = client.lock().unwrap();
+    let started = Instant::now();
+    let client = client.lock().unwrap().clone();
     let mut builder = client.request(request.method.clone().into(), &request.url);
 
     for (key, value) in &request.headers {
@@ -325,7 +328,12 @@ fn send_request(
                 })
                 .collect();
 
-            let bytes = resp.bytes().unwrap_or_default().to_vec();
+            let bytes = read_body(resp, started).map_err(|error| {
+                RequestError::Other(format!(
+                    "Request failed to {} {}: {}",
+                    request.method, request.url, error
+                ))
+            })?;
             let body = String::from_utf8(bytes.clone()).unwrap_or_default();
 
             Ok(Response {
