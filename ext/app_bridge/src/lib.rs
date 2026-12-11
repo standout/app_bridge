@@ -4,6 +4,8 @@ mod component;
 mod error_mapping;
 mod file_ops;
 mod request_builder;
+#[cfg(test)]
+mod ssrf_test_support;
 mod types;
 
 mod wrappers;
