@@ -3,7 +3,9 @@ use crate::component::v4::standout::app::http::Request;
 use reqwest::blocking::Client;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use wasmtime::component::ResourceTable;
+use wasmtime::StoreLimits;
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 use wasmtime_wasi_io::IoView;
 
@@ -15,10 +17,12 @@ pub struct AppState {
     pub request_body_bytes: HashMap<u32, Vec<u8>>,
     pub next_request_id: u32,
     pub environment_variables: HashMap<String, String>,
+    pub limits: StoreLimits,
+    call_deadline: Option<Instant>,
 }
 
 impl AppState {
-    pub fn new(ctx: WasiCtx, env_vars: Option<HashMap<String, String>>) -> Self {
+    pub fn new(ctx: WasiCtx, env_vars: Option<HashMap<String, String>>, limits: StoreLimits) -> Self {
         Self {
             ctx,
             table: ResourceTable::new(),
@@ -27,7 +31,26 @@ impl AppState {
             request_body_bytes: HashMap::new(),
             next_request_id: 0,
             environment_variables: env_vars.unwrap_or_default(),
+            limits,
+            call_deadline: None,
         }
+    }
+
+    pub fn set_call_deadline(&mut self, deadline: Instant) {
+        self.call_deadline = Some(deadline);
+    }
+
+    pub fn call_deadline_passed(&self) -> bool {
+        self.call_deadline.is_none_or(|deadline| Instant::now() >= deadline)
+    }
+
+    /// Time left before the current component call must end. Host work done on
+    /// behalf of the guest (sleeps, HTTP requests) must not outlive it, because
+    /// epoch interruption only fires while the guest is executing wasm.
+    pub fn remaining_call_time(&self) -> Duration {
+        self.call_deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or(Duration::ZERO)
     }
 }
 
@@ -81,6 +104,6 @@ impl IoView for AppState {
 
 impl Default for AppState {
     fn default() -> Self {
-        Self::new(WasiCtxBuilder::new().build(), None)
+        Self::new(WasiCtxBuilder::new().build(), None, StoreLimits::default())
     }
 }

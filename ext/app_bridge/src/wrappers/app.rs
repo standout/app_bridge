@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use wasmtime::Store;
 
 use crate::app_state::AppState;
-use crate::component::{app, build_engine, build_linker, build_store, BridgeWrapper};
+use crate::component::{app, build_engine, build_linker, build_store, with_call_limits, BridgeWrapper};
 use crate::error_mapping::runtime_error;
 use crate::types::{ActionContext, ActionResponse, AppError, ErrorCode, TriggerContext, TriggerResponse};
 use super::{
@@ -80,7 +80,9 @@ impl MutRApp {
 
     pub fn initialize(&self, component_path: String, env_vars: HashMap<String, String>) -> Result<(), Error> {
         let mut this = self.0.borrow_mut();
-        let engine = build_engine();
+        let engine = build_engine().map_err(|e| {
+            runtime_error(format!("Failed to build engine: {}", e))
+        })?;
         let linker = build_linker(&engine).map_err(|e| {
             runtime_error(format!("Failed to build linker: {}", e))
         })?;
@@ -146,8 +148,11 @@ impl MutRApp {
         else {
             return Err(runtime_error("Expected a WIT v6 component"));
         };
-        let response = read(app, store)
-            .map_err(|err| runtime_error(err.to_string()))?
+        let response = with_call_limits(store, |store| read(app, store))
+            .map_err(|err| match err.downcast_ref::<AppError>() {
+                Some(app_err) => Error::from(app_err.clone()),
+                None => runtime_error(err.to_string()),
+            })?
             .map_err(AppError::from)?;
         Ok(match response {
             SchemaResponse::Complete(json) => ("complete".into(), Some(json)),

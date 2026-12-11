@@ -108,14 +108,21 @@ module AppBridge
       raise ActionResponseTooLargeError, "Action response size exceeds 64 kB limit"
     end
 
+    # The native runtime enforces timeout_seconds on every component call. Ruby's
+    # Timeout cannot interrupt native code and must not fire while the native
+    # call is converting its own timeout error, so it only acts as a backstop.
+    def ruby_timeout_seconds
+      timeout_seconds + 5
+    end
+
     def request_action_with_timeout(context)
-      Timeout.timeout(timeout_seconds, TimeoutError, "Action exceeded #{timeout_seconds} seconds") do
+      Timeout.timeout(ruby_timeout_seconds, TimeoutError, "Action exceeded #{timeout_seconds} seconds") do
         _rust_execute_action(context)
       end
     end
 
     def request_events_with_timeout(context)
-      Timeout.timeout(timeout_seconds, TimeoutError, "Polling exceeded #{timeout_seconds} seconds") do
+      Timeout.timeout(ruby_timeout_seconds, TimeoutError, "Polling exceeded #{timeout_seconds} seconds") do
         _rust_fetch_events(context)
       end
     end

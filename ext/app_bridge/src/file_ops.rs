@@ -143,8 +143,9 @@ fn fetch_url(
     client: &reqwest::blocking::Client,
     url: &str,
     headers: Option<&Vec<(String, String)>>,
+    timeout: std::time::Duration,
 ) -> Result<(Vec<u8>, Option<String>, Option<String>), NormalizeError> {
-    let mut request = client.get(url);
+    let mut request = client.get(url).timeout(timeout);
 
     // Add custom headers if provided
     if let Some(hdrs) = headers {
@@ -190,11 +191,12 @@ fn normalize_file(
     source: &str,
     headers: Option<&Vec<(String, String)>>,
     filename: Option<String>,
+    timeout: std::time::Duration,
 ) -> Result<(String, String, String), NormalizeError> {
     let (bytes, content_type, url_filename) = match detect_input_type(source) {
         InputType::Url => {
             let client = client.lock().unwrap();
-            fetch_url(&client, source, headers)?
+            fetch_url(&client, source, headers, timeout)?
         }
         InputType::DataUri => {
             let (ct, bytes) = parse_data_uri(source)?;
@@ -234,7 +236,7 @@ macro_rules! impl_file_host {
                 headers: Option<Vec<(String, String)>>,
                 filename: Option<String>,
             ) -> Result<$v::standout::app::file::FileData, $v::standout::app::file::FileError> {
-                match normalize_file(&self.client, &source, headers.as_ref(), filename) {
+                match normalize_file(&self.client, &source, headers.as_ref(), filename, self.remaining_call_time()) {
                     Ok((base64, content_type, filename)) => Ok($v::standout::app::file::FileData {
                         base64,
                         content_type,

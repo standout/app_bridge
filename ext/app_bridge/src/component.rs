@@ -1,7 +1,12 @@
 use std::collections::HashMap;
 use std::result::Result::Ok;
-use wasmtime::component::{Component, HasSelf, Linker};
-use wasmtime::{Engine, Result, Store};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+use wasmtime::component::{Component, HasSelf, Linker, Resource};
+use wasmtime::{Config, Engine, Result, Store, StoreLimitsBuilder, Trap, UpdateDeadline};
+use wasmtime_wasi::clocks::WasiClocksView;
+use wasmtime_wasi::p2::bindings::clocks::monotonic_clock::Host as MonotonicClockHost;
+use wasmtime_wasi::p2::DynPollable;
 use wasmtime_wasi::WasiCtxBuilder;
 
 use crate::app_state::AppState;
@@ -331,7 +336,7 @@ macro_rules! bridge_method {
     // Simple no-arg method (e.g., trigger_ids, action_ids)
     (fn $name:ident() -> Result<$ok_type:ty> via $interface:ident . $method:ident) => {
         pub fn $name(&self, store: &mut Store<AppState>) -> Result<std::result::Result<$ok_type, AppError>> {
-            match self {
+            with_call_limits(store, |store| match self {
                 BridgeWrapper::V3(b) => {
                     let r = b.$interface().$method(store)?;
                     Ok(r.map_err(Into::into))
@@ -352,13 +357,13 @@ macro_rules! bridge_method {
                     let r = b.$interface().$method(store)?;
                     Ok(r.map_err(Into::into))
                 }
-            }
+            })
         }
     };
     // Method with TriggerContext
     (fn $name:ident(&TriggerContext) -> Result<$ok_type:ty> via $interface:ident . $method:ident, $mode:ident) => {
         pub fn $name(&self, store: &mut Store<AppState>, ctx: &TriggerContext) -> Result<std::result::Result<$ok_type, AppError>> {
-            match self {
+            with_call_limits(store, |store| match self {
                 BridgeWrapper::V3(b) => {
                     let r = b.$interface().$method(store, &ctx.into())?;
                     Ok(r.map(Into::into).map_err(Into::into))
@@ -378,13 +383,13 @@ macro_rules! bridge_method {
                 BridgeWrapper::V6(b) => {
                     Ok(v6_schema_or_run!(b, store, ctx, $interface, $method, $mode))
                 }
-            }
+            })
         }
     };
     // Method with ActionContext
     (fn $name:ident(&ActionContext) -> Result<$ok_type:ty> via $interface:ident . $method:ident, $mode:ident) => {
         pub fn $name(&self, store: &mut Store<AppState>, ctx: &ActionContext) -> Result<std::result::Result<$ok_type, AppError>> {
-            match self {
+            with_call_limits(store, |store| match self {
                 BridgeWrapper::V3(b) => {
                     let r = b.$interface().$method(store, &ctx.into())?;
                     Ok(r.map(Into::into).map_err(Into::into))
@@ -404,7 +409,7 @@ macro_rules! bridge_method {
                 BridgeWrapper::V6(b) => {
                     Ok(v6_schema_or_run!(b, store, ctx, $interface, $method, $mode))
                 }
-            }
+            })
         }
     };
 }
@@ -426,7 +431,7 @@ impl BridgeWrapper {
         &self,
         store: &mut Store<AppState>,
     ) -> Result<String> {
-        match self {
+        with_call_limits(store, |store| match self {
             BridgeWrapper::V5(b) => {
                 b.standout_app_connections().call_connection_config(store)
             }
@@ -434,7 +439,7 @@ impl BridgeWrapper {
                 b.standout_app_connections().call_connection_config(store)
             }
             _ => unreachable!("call_connection_config requires connections_supported"),
-        }
+        })
     }
 }
 
@@ -442,8 +447,56 @@ impl BridgeWrapper {
 // Builder functions
 // ============================================================================
 
-pub fn build_engine() -> Engine {
-    Engine::default()
+/// Wall-clock limit for a single component call, including instantiation.
+pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum size of any single guest linear memory.
+pub const MAX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_MEMORIES: usize = 16;
+const EPOCH_TICK: Duration = Duration::from_millis(10);
+
+/// All components share one engine so a single ticker thread can drive epoch
+/// interruption for every store.
+pub fn build_engine() -> Result<Engine> {
+    static ENGINE: OnceLock<std::result::Result<Engine, String>> = OnceLock::new();
+    ENGINE
+        .get_or_init(|| {
+            let mut config = Config::new();
+            config.epoch_interruption(true);
+            let engine = Engine::new(&config).map_err(|e| e.to_string())?;
+            let ticker = engine.clone();
+            std::thread::Builder::new()
+                .name("app_bridge-epoch".into())
+                .spawn(move || loop {
+                    std::thread::sleep(EPOCH_TICK);
+                    ticker.increment_epoch();
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(engine)
+        })
+        .clone()
+        .map_err(wasmtime::Error::msg)
+}
+
+/// Runs `call` with a fresh per-call deadline. A store that is entered without
+/// going through here traps on its first epoch check, because its epoch
+/// deadline is never extended past the current epoch.
+pub fn with_call_limits<R>(
+    store: &mut Store<AppState>,
+    call: impl FnOnce(&mut Store<AppState>) -> Result<R>,
+) -> Result<R> {
+    store.data_mut().set_call_deadline(Instant::now() + CALL_TIMEOUT);
+    store.set_epoch_deadline(1);
+    let result = call(store);
+    store.data_mut().set_call_deadline(Instant::now());
+    store.set_epoch_deadline(0);
+    result.map_err(|err| match err.downcast_ref::<Trap>() {
+        Some(Trap::Interrupt) => AppError::new(
+            ErrorCode::Timeout,
+            format!("Component call exceeded {} seconds", CALL_TIMEOUT.as_secs()),
+        )
+        .into(),
+        _ => err,
+    })
 }
 
 pub fn build_linker(engine: &Engine) -> Result<Linker<AppState>> {
@@ -477,6 +530,33 @@ pub fn build_linker(engine: &Engine) -> Result<Linker<AppState>> {
     v6::standout::app::environment::add_to_linker::<AppState, HasSelf<AppState>>(&mut linker, |s| s)?;
     v6::standout::app::file::add_to_linker::<AppState, HasSelf<AppState>>(&mut linker, |s| s)?;
 
+    // Clock subscriptions are where a guest blocks inside the host (e.g. a
+    // WASI sleep). Epoch interruption cannot fire there, so cap every
+    // subscription at the time left in the current call.
+    linker.allow_shadowing(true);
+    let mut clock = linker.instance("wasi:clocks/monotonic-clock@0.2.12")?;
+    clock.func_wrap(
+        "subscribe-duration",
+        |mut store: wasmtime::StoreContextMut<'_, AppState>, (duration,): (u64,)| {
+            let remaining = store.data().remaining_call_time();
+            let duration = duration.min(remaining.as_nanos().try_into().unwrap_or(u64::MAX));
+            let pollable: Resource<DynPollable> =
+                store.data_mut().clocks().subscribe_duration(duration)?;
+            Ok((pollable,))
+        },
+    )?;
+    clock.func_wrap(
+        "subscribe-instant",
+        |mut store: wasmtime::StoreContextMut<'_, AppState>, (when,): (u64,)| {
+            let remaining: u64 = store.data().remaining_call_time().as_nanos().try_into().unwrap_or(u64::MAX);
+            let mut clocks = store.data_mut().clocks();
+            let latest = clocks.now()?.saturating_add(remaining);
+            let pollable: Resource<DynPollable> = clocks.subscribe_instant(when.min(latest))?;
+            Ok((pollable,))
+        },
+    )?;
+    linker.allow_shadowing(false);
+
     Ok(linker)
 }
 
@@ -489,7 +569,21 @@ pub fn build_store(engine: &Engine, env_vars: Option<HashMap<String, String>>) -
         }
     }
 
-    Store::new(engine, AppState::new(builder.build(), env_vars))
+    let limits = StoreLimitsBuilder::new()
+        .memory_size(MAX_MEMORY_BYTES)
+        .memories(MAX_MEMORIES)
+        .trap_on_grow_failure(true)
+        .build();
+    let mut store = Store::new(engine, AppState::new(builder.build(), env_vars, limits));
+    store.limiter(|state| &mut state.limits);
+    store.epoch_deadline_callback(|state| {
+        if state.data().call_deadline_passed() {
+            Err(Trap::Interrupt.into())
+        } else {
+            Ok(UpdateDeadline::Continue(1))
+        }
+    });
+    store
 }
 
 /// Try to instantiate a WASM component.
@@ -503,31 +597,47 @@ pub fn app(
     let component = Component::from_file(&engine, &file_path)?;
 
     // Try versions newest-first. When adding vN, insert at the top.
-    if let Ok(instance) = v6::Bridge::instantiate(&mut *store, &component, &linker) {
-        return Ok(BridgeWrapper::V6(instance));
+    match with_call_limits(store, |store| v6::Bridge::instantiate(&mut *store, &component, &linker)) {
+        Ok(instance) => return Ok(BridgeWrapper::V6(instance)),
+        Err(err) if is_call_limit_error(&err) => return Err(err),
+        Err(_) => {}
     }
 
     // v5 (legacy - has connections interface)
-    if let Ok(instance) = v5::Bridge::instantiate(&mut *store, &component, &linker) {
-        return Ok(BridgeWrapper::V5(instance));
+    match with_call_limits(store, |store| v5::Bridge::instantiate(&mut *store, &component, &linker)) {
+        Ok(instance) => return Ok(BridgeWrapper::V5(instance)),
+        Err(err) if is_call_limit_error(&err) => return Err(err),
+        Err(_) => {}
     }
 
     // v4.1 (has file interface + retry-with-reference)
-    if let Ok(instance) = v4_1::Bridge::instantiate(&mut *store, &component, &linker) {
-        return Ok(BridgeWrapper::V4_1(instance));
+    match with_call_limits(store, |store| v4_1::Bridge::instantiate(&mut *store, &component, &linker)) {
+        Ok(instance) => return Ok(BridgeWrapper::V4_1(instance)),
+        Err(err) if is_call_limit_error(&err) => return Err(err),
+        Err(_) => {}
     }
 
     // v4
-    if let Ok(instance) = v4::Bridge::instantiate(&mut *store, &component, &linker) {
-        return Ok(BridgeWrapper::V4(instance));
+    match with_call_limits(store, |store| v4::Bridge::instantiate(&mut *store, &component, &linker)) {
+        Ok(instance) => return Ok(BridgeWrapper::V4(instance)),
+        Err(err) if is_call_limit_error(&err) => return Err(err),
+        Err(_) => {}
     }
 
     // v3 (legacy - no file interface)
-    if let Ok(instance) = v3::Bridge::instantiate(&mut *store, &component, &linker) {
-        return Ok(BridgeWrapper::V3(instance));
+    match with_call_limits(store, |store| v3::Bridge::instantiate(&mut *store, &component, &linker)) {
+        Ok(instance) => return Ok(BridgeWrapper::V3(instance)),
+        Err(err) if is_call_limit_error(&err) => return Err(err),
+        Err(_) => {}
     }
 
     Err(wasmtime::Error::msg(
         "Failed to instantiate component: no compatible WIT version found (tried v6, v5, v4.1, v4, v3)",
     ))
+}
+
+fn is_call_limit_error(err: &wasmtime::Error) -> bool {
+    err.downcast_ref::<AppError>()
+        .is_some_and(|e| matches!(e.code, ErrorCode::Timeout))
+        || err.downcast_ref::<Trap>().is_some()
 }

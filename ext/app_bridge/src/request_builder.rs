@@ -121,7 +121,7 @@ macro_rules! impl_host_request_builder {
                 match self.request_list.get(&id).cloned() {
                     Some(request) => {
                         let body_bytes = self.request_body_bytes.get(&id).map(|b| b.as_slice());
-                        send_request(&self.client, &request, body_bytes)
+                        send_request(&self.client, &request, body_bytes, self.remaining_call_time())
                             .map(Into::into)
                             .map_err(Into::into)
                     }
@@ -298,9 +298,12 @@ fn send_request(
     client: &std::sync::Arc<std::sync::Mutex<reqwest::blocking::Client>>,
     request: &Request,
     body_bytes: Option<&[u8]>,
+    timeout: std::time::Duration,
 ) -> Result<Response, RequestError> {
     let client = client.lock().unwrap();
-    let mut builder = client.request(request.method.clone().into(), &request.url);
+    let mut builder = client
+        .request(request.method.clone().into(), &request.url)
+        .timeout(timeout);
 
     for (key, value) in &request.headers {
         builder = builder.header(key, value);
