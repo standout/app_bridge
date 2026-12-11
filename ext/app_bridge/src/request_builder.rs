@@ -486,4 +486,205 @@ mod tests {
         assert_eq!(response.body_bytes, Some(body));
         mock.assert();
     }
+
+    use crate::ssrf_test_support::{
+        self, fixed, lock_net, HostsAlias, RebindHarness, Server, ALLOWED_BODY, ALLOWED_V4,
+        LOOPBACK_NAME, METADATA_V4, SECRET_BODY,
+    };
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    fn http_get(
+        url: &str,
+    ) -> Result<v4::standout::app::http::Response, v4::standout::app::http::RequestError> {
+        use v4::standout::app::http::HostRequestBuilder;
+
+        let mut app_state = AppState::default();
+        let builder = app_state.new();
+        let builder = app_state.method(builder, Method::Get);
+        let builder = app_state.url(builder, url.to_string());
+        app_state.send(builder)
+    }
+
+    #[test]
+    fn ssrf_http_still_fetches_an_address_outside_the_blocked_ranges() {
+        let _net = lock_net();
+        ssrf_test_support::ensure_ipv4_on_lo(ALLOWED_V4);
+        let server = Server::bind(IpAddr::V4(ALLOWED_V4), fixed(ALLOWED_BODY));
+
+        let response = http_get(&server.url("/ok")).expect("non-blocked address should be fetched");
+
+        assert_eq!(server.count(), 1);
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, ALLOWED_BODY);
+    }
+
+    #[test]
+    fn ssrf_http_follows_a_redirect_that_stays_outside_the_blocked_ranges() {
+        let _net = lock_net();
+        ssrf_test_support::ensure_ipv4_on_lo(ALLOWED_V4);
+        let server = Server::bind(
+            IpAddr::V4(ALLOWED_V4),
+            std::sync::Arc::new(|path| {
+                if path == "/jump" {
+                    ssrf_test_support::HttpReply {
+                        status: 302,
+                        location: Some("/land".to_string()),
+                        body: String::new(),
+                    }
+                } else {
+                    ssrf_test_support::HttpReply {
+                        status: 200,
+                        location: None,
+                        body: ALLOWED_BODY.to_string(),
+                    }
+                }
+            }),
+        );
+        let response = http_get(&server.url("/jump")).expect("allowed redirect should be followed");
+
+        assert!(server.count() >= 2, "redirect target was not requested");
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, ALLOWED_BODY);
+    }
+
+    #[test]
+    fn ssrf_http_refuses_ipv4_loopback_without_connecting() {
+        let _net = lock_net();
+        let server = Server::bind(IpAddr::V4(Ipv4Addr::LOCALHOST), fixed(SECRET_BODY));
+
+        let result = http_get(&server.url("/secret"));
+
+        ssrf_test_support::assert_secret_not_delivered(
+            server.count(),
+            result.as_ref().ok().map(|r| r.body.as_str()),
+        );
+        assert!(result.is_err(), "loopback fetch returned {result:?}");
+    }
+
+    #[test]
+    fn ssrf_http_refuses_ipv6_loopback_without_connecting() {
+        let _net = lock_net();
+        let server = Server::bind(IpAddr::V6(Ipv6Addr::LOCALHOST), fixed(SECRET_BODY));
+
+        let result = http_get(&server.url("/secret"));
+
+        ssrf_test_support::assert_secret_not_delivered(
+            server.count(),
+            result.as_ref().ok().map(|r| r.body.as_str()),
+        );
+        assert!(result.is_err(), "ipv6 loopback fetch returned {result:?}");
+    }
+
+    #[test]
+    fn ssrf_http_refuses_link_local_metadata_without_connecting() {
+        let _net = lock_net();
+        ssrf_test_support::ensure_ipv4_on_lo(METADATA_V4);
+        let server = Server::bind(IpAddr::V4(METADATA_V4), fixed(SECRET_BODY));
+
+        let result = http_get(&server.url("/latest/meta-data"));
+
+        ssrf_test_support::assert_secret_not_delivered(
+            server.count(),
+            result.as_ref().ok().map(|r| r.body.as_str()),
+        );
+        assert!(result.is_err(), "metadata fetch returned {result:?}");
+    }
+
+    #[test]
+    fn ssrf_http_refuses_a_name_that_resolves_to_loopback() {
+        let _net = lock_net();
+        let _hosts = HostsAlias::loopback();
+        let server = Server::bind(IpAddr::V4(Ipv4Addr::LOCALHOST), fixed(SECRET_BODY));
+        let url = format!("http://{LOOPBACK_NAME}:{}/secret", server.addr.port());
+
+        let result = http_get(&url);
+
+        ssrf_test_support::assert_secret_not_delivered(
+            server.count(),
+            result.as_ref().ok().map(|r| r.body.as_str()),
+        );
+        assert!(
+            result.is_err(),
+            "resolved loopback name returned {result:?}"
+        );
+    }
+
+    #[test]
+    fn ssrf_http_refuses_a_redirect_onto_loopback_without_connecting() {
+        let _net = lock_net();
+        ssrf_test_support::ensure_ipv4_on_lo(ALLOWED_V4);
+        let secret = Server::bind(IpAddr::V4(Ipv4Addr::LOCALHOST), fixed(SECRET_BODY));
+        let secret_url = secret.url("/secret");
+        let redirector = Server::bind(
+            IpAddr::V4(ALLOWED_V4),
+            std::sync::Arc::new(move |_path| ssrf_test_support::HttpReply {
+                status: 302,
+                location: Some(secret_url.clone()),
+                body: String::new(),
+            }),
+        );
+
+        let result = http_get(&redirector.url("/jump"));
+
+        assert!(
+            redirector.count() >= 1,
+            "the allowed redirector was not contacted"
+        );
+        ssrf_test_support::assert_secret_not_delivered(
+            secret.count(),
+            result.as_ref().ok().map(|r| r.body.as_str()),
+        );
+        assert!(
+            result.is_err(),
+            "redirect onto loopback returned {result:?}"
+        );
+    }
+
+    #[test]
+    fn ssrf_http_refuses_a_redirect_onto_metadata_without_connecting() {
+        let _net = lock_net();
+        ssrf_test_support::ensure_ipv4_on_lo(ALLOWED_V4);
+        ssrf_test_support::ensure_ipv4_on_lo(METADATA_V4);
+        let secret = Server::bind(IpAddr::V4(METADATA_V4), fixed(SECRET_BODY));
+        let secret_url = secret.url("/latest/meta-data");
+        let redirector = Server::bind(
+            IpAddr::V4(ALLOWED_V4),
+            std::sync::Arc::new(move |_path| ssrf_test_support::HttpReply {
+                status: 302,
+                location: Some(secret_url.clone()),
+                body: String::new(),
+            }),
+        );
+
+        let result = http_get(&redirector.url("/jump"));
+
+        assert!(
+            redirector.count() >= 1,
+            "the allowed redirector was not contacted"
+        );
+        ssrf_test_support::assert_secret_not_delivered(
+            secret.count(),
+            result.as_ref().ok().map(|r| r.body.as_str()),
+        );
+        assert!(
+            result.is_err(),
+            "redirect onto metadata returned {result:?}"
+        );
+    }
+
+    #[test]
+    fn ssrf_http_refuses_when_a_redirect_hostname_rebinds_to_loopback() {
+        let _net = lock_net();
+        let harness = RebindHarness::start();
+
+        let result = http_get(&harness.start_url);
+
+        ssrf_test_support::assert_secret_not_delivered(
+            harness
+                .secret_hits
+                .load(std::sync::atomic::Ordering::SeqCst),
+            result.as_ref().ok().map(|r| r.body.as_str()),
+        );
+        assert!(result.is_err(), "rebinding redirect returned {result:?}");
+    }
 }

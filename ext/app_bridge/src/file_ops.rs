@@ -325,4 +325,103 @@ mod tests {
         assert_eq!(content_type, "text/plain");
         assert_eq!(bytes, b"Hello World");
     }
+
+    use crate::component::v4::standout::app::file::Host;
+    use crate::ssrf_test_support::{
+        self, fixed, lock_net, RebindHarness, Server, ALLOWED_BODY, ALLOWED_V4, METADATA_V4,
+        SECRET_BODY,
+    };
+    use std::net::{IpAddr, Ipv4Addr};
+
+    fn normalize_url(
+        url: &str,
+    ) -> Result<v4::standout::app::file::FileData, v4::standout::app::file::FileError> {
+        let mut app_state = AppState::default();
+        app_state.normalize(url.to_string(), None, None)
+    }
+
+    fn decoded_base64(data: &str) -> Vec<u8> {
+        BASE64.decode(data).expect("file data is base64")
+    }
+
+    #[test]
+    fn ssrf_file_still_fetches_an_address_outside_the_blocked_ranges() {
+        let _net = lock_net();
+        ssrf_test_support::ensure_ipv4_on_lo(ALLOWED_V4);
+        let server = Server::bind(IpAddr::V4(ALLOWED_V4), fixed(ALLOWED_BODY));
+
+        let file = normalize_url(&server.url("/file.txt")).expect("non-blocked file URL");
+
+        assert_eq!(server.count(), 1);
+        assert_eq!(decoded_base64(&file.base64), ALLOWED_BODY.as_bytes());
+    }
+
+    #[test]
+    fn ssrf_file_refuses_ipv4_loopback_without_connecting() {
+        let _net = lock_net();
+        let server = Server::bind(IpAddr::V4(Ipv4Addr::LOCALHOST), fixed(SECRET_BODY));
+
+        let result = normalize_url(&server.url("/secret.txt"));
+
+        assert_eq!(server.count(), 0, "loopback file URL was fetched");
+        assert!(result.is_err(), "loopback file URL returned {result:?}");
+    }
+
+    #[test]
+    fn ssrf_file_refuses_link_local_metadata_without_connecting() {
+        let _net = lock_net();
+        ssrf_test_support::ensure_ipv4_on_lo(METADATA_V4);
+        let server = Server::bind(IpAddr::V4(METADATA_V4), fixed(SECRET_BODY));
+
+        let result = normalize_url(&server.url("/latest/meta-data"));
+
+        assert_eq!(server.count(), 0, "metadata file URL was fetched");
+        assert!(result.is_err(), "metadata file URL returned {result:?}");
+    }
+
+    #[test]
+    fn ssrf_file_refuses_a_redirect_onto_loopback_without_connecting() {
+        let _net = lock_net();
+        ssrf_test_support::ensure_ipv4_on_lo(ALLOWED_V4);
+        let secret = Server::bind(IpAddr::V4(Ipv4Addr::LOCALHOST), fixed(SECRET_BODY));
+        let secret_url = secret.url("/secret.txt");
+        let redirector = Server::bind(
+            IpAddr::V4(ALLOWED_V4),
+            std::sync::Arc::new(move |_path| ssrf_test_support::HttpReply {
+                status: 302,
+                location: Some(secret_url.clone()),
+                body: String::new(),
+            }),
+        );
+
+        let result = normalize_url(&redirector.url("/file.txt"));
+
+        assert!(
+            redirector.count() >= 1,
+            "the allowed redirector was not contacted"
+        );
+        assert_eq!(
+            secret.count(),
+            0,
+            "file normalize followed a redirect onto loopback"
+        );
+        assert!(result.is_err(), "redirected file URL returned {result:?}");
+    }
+
+    #[test]
+    fn ssrf_file_refuses_when_a_redirect_hostname_rebinding_to_loopback() {
+        let _net = lock_net();
+        let harness = RebindHarness::start();
+
+        let result = normalize_url(&harness.start_url);
+
+        assert_eq!(
+            harness
+                .secret_hits
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "file normalize followed a rebinding redirect onto loopback"
+        );
+        assert!(result.is_err(), "rebinding file URL returned {result:?}");
+    }
 }
