@@ -10,10 +10,12 @@
 //! Combined PEMs, encrypted keys, PKCS#1, and SEC1 are handled by the platform
 //! (Integrationer), not here. Only `serialized-data.tls` is read.
 
+use crate::net_guard::{install_destination_guard, DestinationPolicy, PinnedProxyAddrs};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use reqwest::blocking::Client;
 use reqwest::{Certificate, Identity};
 use serde_json::Value;
+use std::sync::Arc;
 
 const CLIENT_CERT: &str = "client_cert";
 const CLIENT_KEY: &str = "client_key";
@@ -26,7 +28,18 @@ const CA_CERT: &str = "ca_cert";
 /// Returns `Ok(None)` when no TLS keys are set (caller should use the default client).
 pub fn client_from_serialized_data(serialized_data: &str) -> Result<Option<Client>, String> {
     let tls = TlsMaterial::parse(serialized_data)?;
-    tls.build_client()
+    tls.build_client(None)
+}
+
+/// Same as [`client_from_serialized_data`], with the destination guard and
+/// proxy pins used by the process HTTP client.
+pub fn guarded_client_from_serialized_data(
+    serialized_data: &str,
+    policy: DestinationPolicy,
+    pins: &Arc<PinnedProxyAddrs>,
+) -> Result<Option<Client>, String> {
+    let tls = TlsMaterial::parse(serialized_data)?;
+    tls.build_client(Some((policy, pins)))
 }
 
 struct TlsMaterial {
@@ -80,7 +93,10 @@ impl TlsMaterial {
         Ok(Self { identity, ca_certs })
     }
 
-    fn build_client(self) -> Result<Option<Client>, String> {
+    fn build_client(
+        self,
+        guard: Option<(DestinationPolicy, &Arc<PinnedProxyAddrs>)>,
+    ) -> Result<Option<Client>, String> {
         if self.identity.is_none() && self.ca_certs.is_empty() {
             return Ok(None);
         }
@@ -91,6 +107,9 @@ impl TlsMaterial {
         }
         for cert in self.ca_certs {
             builder = builder.add_root_certificate(cert);
+        }
+        if let Some((policy, pins)) = guard {
+            builder = install_destination_guard(builder, policy, pins);
         }
         builder
             .build()
@@ -141,9 +160,9 @@ fn identity_from_object(
         (None, Some(_)) => {
             Err("client_key is set without client_cert; provide both PEM fields".to_string())
         }
-        (Some(_), None) => Err(
-            "client_key is required; platform must split combined PEM before WASM".to_string(),
-        ),
+        (Some(_), None) => {
+            Err("client_key is required; platform must split combined PEM before WASM".to_string())
+        }
         (Some(cert), Some(key)) => {
             if pem_is_encrypted(&key) {
                 return Err(
@@ -164,8 +183,8 @@ fn pem_is_encrypted(pem: &[u8]) -> bool {
 }
 
 fn ca_certificates_from_material(bytes: &[u8]) -> Result<Vec<Certificate>, String> {
-    let certs = Certificate::from_pem_bundle(bytes)
-        .map_err(|err| format!("Invalid ca_cert PEM: {err}"))?;
+    let certs =
+        Certificate::from_pem_bundle(bytes).map_err(|err| format!("Invalid ca_cert PEM: {err}"))?;
     if certs.is_empty() {
         return Err("ca_cert has no CERTIFICATE PEM block".to_string());
     }

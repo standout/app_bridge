@@ -44,6 +44,7 @@ dependencies = [
  "rustls-webpki",
  "serde",
  "serde_json",
+ "tokio",
  "wasmtime",
  "wasmtime-wasi",
  "wasmtime-wasi-io",

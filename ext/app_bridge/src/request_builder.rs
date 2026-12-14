@@ -1,6 +1,7 @@
 use crate::app_state::AppState;
-use crate::component::{v3, v4, v4_1, v5, v6};
 use crate::component::v4::standout::app::http::{Method, Request, RequestError};
+use crate::component::{v3, v4, v4_1, v5, v6};
+use crate::net_guard::{check_url, DestinationPolicy, PinnedProxyAddrs};
 use reqwest::Method as ReqwestMethod;
 use std::result::Result::Ok;
 use wasmtime::component::Resource;
@@ -116,14 +117,21 @@ macro_rules! impl_host_request_builder {
             fn send(
                 &mut self,
                 self_: Resource<$v::standout::app::http::RequestBuilder>,
-            ) -> Result<$v::standout::app::http::Response, $v::standout::app::http::RequestError> {
+            ) -> Result<$v::standout::app::http::Response, $v::standout::app::http::RequestError>
+            {
                 let id = self_.rep();
                 match self.request_list.get(&id).cloned() {
                     Some(request) => {
                         let body_bytes = self.request_body_bytes.get(&id).map(|b| b.as_slice());
-                        send_request(&self.http_client(), &request, body_bytes)
-                            .map(Into::into)
-                            .map_err(Into::into)
+                        send_request(
+                            &self.http_client(),
+                            self.destination_policy,
+                            &self.pinned_proxy_hosts,
+                            &request,
+                            body_bytes,
+                        )
+                        .map(Into::into)
+                        .map_err(Into::into)
                     }
                     None => Err($v::standout::app::http::RequestError::Other(
                         "Request not found".to_string(),
@@ -175,7 +183,6 @@ macro_rules! impl_host_request_builder_body_bytes {
     };
     ($v:ident, no) => {};
 }
-
 
 // ============================================================================
 // Macro to implement HTTP type conversions for a version
@@ -296,9 +303,17 @@ struct Response {
 
 fn send_request(
     client: &std::sync::Arc<std::sync::Mutex<reqwest::blocking::Client>>,
+    policy: DestinationPolicy,
+    pins: &PinnedProxyAddrs,
     request: &Request,
     body_bytes: Option<&[u8]>,
 ) -> Result<Response, RequestError> {
+    check_url(policy, pins, &request.url).map_err(|error| {
+        RequestError::Other(format!(
+            "Request failed to {} {}: {}",
+            request.method, request.url, error
+        ))
+    })?;
     let client = client.lock().unwrap();
     let mut builder = client.request(request.method.clone().into(), &request.url);
 
@@ -424,7 +439,8 @@ mod tests {
         });
         let url = format!("{}/headers", server.base_url());
 
-        let mut app_state = AppState::default();
+        let mut app_state =
+            AppState::default().with_destination_policy(DestinationPolicy::Unrestricted);
         let builder = app_state.new();
         let builder = app_state.method(builder, Method::Get);
         let builder = app_state.url(builder, url);
@@ -441,14 +457,13 @@ mod tests {
 
         let server = MockServer::start();
         let mock = server.mock(|when, then| {
-            when.method(POST)
-                .path("/upload")
-                .body("raw-bytes");
+            when.method(POST).path("/upload").body("raw-bytes");
             then.status(200);
         });
         let url = format!("{}/upload", server.base_url());
 
-        let mut app_state = AppState::default();
+        let mut app_state =
+            AppState::default().with_destination_policy(DestinationPolicy::Unrestricted);
         let builder = app_state.new();
         let builder = app_state.method(builder, v4_1::standout::app::http::Method::Post);
         let builder = app_state.url(builder, url);
@@ -475,7 +490,8 @@ mod tests {
         });
         let url = format!("{}/download", server.base_url());
 
-        let mut app_state = AppState::default();
+        let mut app_state =
+            AppState::default().with_destination_policy(DestinationPolicy::Unrestricted);
         let builder = app_state.new();
         let builder = app_state.method(builder, v4_1::standout::app::http::Method::Post);
         let builder = app_state.url(builder, url);
@@ -502,7 +518,8 @@ mod tests {
     fn sends_http_after_applying_pem_identity() {
         use v4::standout::app::http::HostRequestBuilder;
 
-        let mut app_state = AppState::default();
+        let mut app_state =
+            AppState::default().with_destination_policy(DestinationPolicy::Unrestricted);
         app_state
             .apply_connection_tls(&crate::tls_client::test_pem_connection_json())
             .expect("PEM identity should apply");
