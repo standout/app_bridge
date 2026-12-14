@@ -1,6 +1,6 @@
-use crate::component::{v3, v4, v4_1, v5, v6};
 use crate::component::v4::standout::app::http::Request;
-use crate::net_guard::{build_client, DestinationPolicy};
+use crate::component::{v3, v4, v4_1, v5, v6};
+use crate::net_guard::{build_client, DestinationPolicy, PinnedProxyAddrs};
 use reqwest::blocking::Client;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -13,6 +13,7 @@ pub struct AppState {
     table: ResourceTable,
     pub client: Arc<Mutex<Client>>,
     pub destination_policy: DestinationPolicy,
+    pub pinned_proxy_hosts: Arc<PinnedProxyAddrs>,
     pub request_list: HashMap<u32, Request>,
     pub request_body_bytes: HashMap<u32, Vec<u8>>,
     pub next_request_id: u32,
@@ -21,11 +22,13 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(ctx: WasiCtx, env_vars: Option<HashMap<String, String>>) -> Self {
+        let (client, pinned_proxy_hosts) = build_client(DestinationPolicy::PublicOnly);
         Self {
             ctx,
             table: ResourceTable::new(),
-            client: Arc::new(Mutex::new(build_client(DestinationPolicy::PublicOnly))),
+            client: Arc::new(Mutex::new(client)),
             destination_policy: DestinationPolicy::PublicOnly,
+            pinned_proxy_hosts,
             request_list: HashMap::new(),
             request_body_bytes: HashMap::new(),
             next_request_id: 0,
@@ -35,7 +38,9 @@ impl AppState {
 
     #[cfg(test)]
     pub fn with_destination_policy(mut self, policy: DestinationPolicy) -> Self {
-        self.client = Arc::new(Mutex::new(build_client(policy)));
+        let (client, pinned_proxy_hosts) = build_client(policy);
+        self.client = Arc::new(Mutex::new(client));
+        self.pinned_proxy_hosts = pinned_proxy_hosts;
         self.destination_policy = policy;
         self
     }

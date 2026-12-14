@@ -32,37 +32,59 @@ impl Default for DestinationPolicy {
     }
 }
 
-pub fn build_client(policy: DestinationPolicy) -> Client {
-    // Hold the env lock across the read so a test can publish proxy variables
-    // and build the client as one step. Every build waits, including the
-    // unrestricted client, so it cannot observe that temporary environment.
-    let _env_lock = env_lock();
+/// Builds the HTTP client and the proxy-host pins that client will dial.
+///
+/// The pins are resolved once, here, and kept with the client. Later URL
+/// checks use this map, so a request does not look up proxy DNS and does not
+/// wait on any other request's lookup.
+pub fn build_client(policy: DestinationPolicy) -> (Client, Arc<PinnedProxyAddrs>) {
     match policy {
-        DestinationPolicy::PublicOnly => {
-            let pins = proxy_pin_map_locked();
-            let redirect_pins = Arc::clone(&pins);
-            let mut builder = Client::builder()
-                .dns_resolver(Arc::new(GuardedResolver))
-                .redirect(redirect::Policy::custom(move |attempt| {
-                    guarded_redirect(attempt, &redirect_pins)
-                }));
-            for (host, addrs) in pins.iter() {
-                builder = builder.resolve_to_addrs(host, addrs);
-            }
-            builder.build().expect("failed to build HTTP client")
-        }
+        DestinationPolicy::PublicOnly => build_public_client(),
         #[cfg(test)]
-        DestinationPolicy::Unrestricted => Client::new(),
+        DestinationPolicy::Unrestricted => {
+            // Wait until a test has restored the proxy environment. Reqwest
+            // reads it while the client is built; that read does not resolve DNS.
+            let _env_lock = env_lock();
+            (Client::new(), Arc::new(PinnedProxyAddrs::new()))
+        }
+    }
+}
+
+fn build_public_client() -> (Client, Arc<PinnedProxyAddrs>) {
+    loop {
+        let snapshot = snapshot_proxy_env();
+        // DNS runs without the environment lock so another client build or URL
+        // check is not stuck behind a slow proxy lookup.
+        let pins = Arc::new(resolve_proxy_pins_from(&snapshot));
+        let _env_lock = env_lock();
+        if snapshot_proxy_env() != snapshot {
+            continue;
+        }
+        let redirect_pins = Arc::clone(&pins);
+        let mut builder = Client::builder()
+            .dns_resolver(Arc::new(GuardedResolver))
+            .redirect(redirect::Policy::custom(move |attempt| {
+                guarded_redirect(attempt, &redirect_pins)
+            }));
+        for (host, addrs) in pins.iter() {
+            builder = builder.resolve_to_addrs(host, addrs);
+        }
+        let client = builder.build().expect("failed to build HTTP client");
+        return (client, pins);
     }
 }
 
 /// Refuses URLs whose host is an IP literal in a blocked range, or a proxy
-/// hostname pinned to a blocked address.
-pub fn check_url(policy: DestinationPolicy, url: &str) -> Result<(), String> {
+/// hostname in `pins`.
+pub fn check_url(
+    policy: DestinationPolicy,
+    pins: &PinnedProxyAddrs,
+    url: &str,
+) -> Result<(), String> {
     match policy {
         DestinationPolicy::PublicOnly => {
             let parsed = Url::parse(url).map_err(|e| format!("Invalid URL: {e}"))?;
-            check_destination(&parsed, &proxy_pins())
+            check_destination(&parsed, pins)
         }
         #[cfg(test)]
         DestinationPolicy::Unrestricted => Ok(()),
@@ -167,7 +189,7 @@ fn is_blocked_v6(ip: Ipv6Addr) -> bool {
         || ip == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
 }
 
-type PinnedProxyAddrs = HashMap<String, Vec<SocketAddr>>;
+pub type PinnedProxyAddrs = HashMap<String, Vec<SocketAddr>>;
 
 const PROXY_ENV_KEYS: &[&str] = &[
     "ALL_PROXY",
@@ -180,7 +202,6 @@ const PROXY_ENV_KEYS: &[&str] = &[
 ];
 
 static PROXY_ENV: Mutex<()> = Mutex::new(());
-static PROXY_PIN_CACHE: Mutex<Option<(String, Arc<PinnedProxyAddrs>)>> = Mutex::new(None);
 
 thread_local! {
     static PROXY_ENV_HELD: Cell<bool> = const { Cell::new(false) };
@@ -196,9 +217,9 @@ impl Drop for EnvLock {
     }
 }
 
-/// Serializes reads of the proxy environment. Re-entrant on the thread that
-/// already holds it, so `build_client` can run inside a test that publishes
-/// those variables for the duration of the call.
+/// Serializes a snapshot of the proxy environment. Re-entrant on the thread
+/// that already holds it, so a test can publish those variables and then build
+/// a client. The lock is not held across DNS.
 fn env_lock() -> Option<EnvLock> {
     if PROXY_ENV_HELD.with(|held| held.get()) {
         return None;
@@ -208,32 +229,14 @@ fn env_lock() -> Option<EnvLock> {
     Some(EnvLock { _guard: guard })
 }
 
-fn proxy_pins() -> Arc<PinnedProxyAddrs> {
+fn snapshot_proxy_env() -> HashMap<String, String> {
     let _env_lock = env_lock();
-    proxy_pin_map_locked()
-}
-
-fn proxy_pin_map_locked() -> Arc<PinnedProxyAddrs> {
-    let fingerprint = proxy_env_fingerprint();
-    let mut cache = PROXY_PIN_CACHE
-        .lock()
-        .unwrap_or_else(|err| err.into_inner());
-    if let Some((cached, pins)) = cache.as_ref() {
-        if cached == &fingerprint {
-            return Arc::clone(pins);
-        }
-    }
-    let pins = Arc::new(resolve_proxy_pins());
-    *cache = Some((fingerprint, Arc::clone(&pins)));
-    pins
-}
-
-fn proxy_env_fingerprint() -> String {
     PROXY_ENV_KEYS
         .iter()
-        .map(|key| match std::env::var(key) {
-            Ok(value) => format!("{key}={value}\n"),
-            Err(_) => format!("{key}=\n"),
+        .filter_map(|key| {
+            std::env::var(key)
+                .ok()
+                .map(|value| ((*key).to_string(), value))
         })
         .collect()
 }
@@ -241,12 +244,17 @@ fn proxy_env_fingerprint() -> String {
 /// Hostnames of `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY` that the system
 /// resolver maps to a blocked address, with those addresses (blocked first).
 ///
-/// IP literals are omitted: reqwest never asks the resolver for them, so the
-/// destination guard cannot refuse the dial. Reqwest also ignores `HTTP_PROXY`
-/// when `REQUEST_METHOD` is set, and this follows that rule.
+/// Each call reads the environment and resolves again. A failed lookup is not
+/// remembered, so the next client build tries the proxy hostname once more.
+/// IP literals are omitted: reqwest never asks the resolver for them. Reqwest
+/// also ignores `HTTP_PROXY` when `REQUEST_METHOD` is set, and this follows that.
 fn resolve_proxy_pins() -> PinnedProxyAddrs {
+    resolve_proxy_pins_from(&snapshot_proxy_env())
+}
+
+fn resolve_proxy_pins_from(env: &HashMap<String, String>) -> PinnedProxyAddrs {
     let mut pins = HashMap::new();
-    for url in env_proxy_urls() {
+    for url in env_proxy_urls(env) {
         let Some(host) = url.host_str() else {
             continue;
         };
@@ -272,20 +280,20 @@ fn resolve_proxy_pins() -> PinnedProxyAddrs {
     pins
 }
 
-fn env_proxy_urls() -> Vec<Url> {
-    let all = match proxy_var_status("ALL_PROXY") {
+fn env_proxy_urls(env: &HashMap<String, String>) -> Vec<Url> {
+    let all = match proxy_var_status(env, "ALL_PROXY") {
         VarStatus::Valid(url) => Some(url),
-        VarStatus::Missing | VarStatus::Invalid => match proxy_var_status("all_proxy") {
+        VarStatus::Missing | VarStatus::Invalid => match proxy_var_status(env, "all_proxy") {
             VarStatus::Valid(url) => Some(url),
             VarStatus::Missing | VarStatus::Invalid => None,
         },
     };
     let mut http = all.clone();
     let mut https = all;
-    if !cgi_request() {
-        apply_proxy_override(&mut http, "HTTP_PROXY", "http_proxy");
+    if !cgi_request(env) {
+        apply_proxy_override(env, &mut http, "HTTP_PROXY", "http_proxy");
     }
-    apply_proxy_override(&mut https, "HTTPS_PROXY", "https_proxy");
+    apply_proxy_override(env, &mut https, "HTTPS_PROXY", "https_proxy");
 
     let mut urls = Vec::new();
     if let Some(url) = http {
@@ -297,11 +305,16 @@ fn env_proxy_urls() -> Vec<Url> {
     urls
 }
 
-fn apply_proxy_override(slot: &mut Option<Url>, primary: &str, fallback: &str) {
-    match proxy_var_status(primary) {
+fn apply_proxy_override(
+    env: &HashMap<String, String>,
+    slot: &mut Option<Url>,
+    primary: &str,
+    fallback: &str,
+) {
+    match proxy_var_status(env, primary) {
         VarStatus::Valid(url) => *slot = Some(url),
         VarStatus::Invalid | VarStatus::Missing => {
-            if let VarStatus::Valid(url) = proxy_var_status(fallback) {
+            if let VarStatus::Valid(url) = proxy_var_status(env, fallback) {
                 *slot = Some(url);
             }
         }
@@ -314,11 +327,11 @@ enum VarStatus {
     Valid(Url),
 }
 
-fn proxy_var_status(key: &str) -> VarStatus {
-    match std::env::var(key) {
-        Err(_) => VarStatus::Missing,
-        Ok(value) if value.trim().is_empty() => VarStatus::Invalid,
-        Ok(value) => match parse_proxy_value(&value) {
+fn proxy_var_status(env: &HashMap<String, String>, key: &str) -> VarStatus {
+    match env.get(key) {
+        None => VarStatus::Missing,
+        Some(value) if value.trim().is_empty() => VarStatus::Invalid,
+        Some(value) => match parse_proxy_value(value) {
             Some(url) => VarStatus::Valid(url),
             None => VarStatus::Invalid,
         },
@@ -335,8 +348,8 @@ fn parse_proxy_value(raw: &str) -> Option<Url> {
     }
 }
 
-fn cgi_request() -> bool {
-    std::env::var_os("REQUEST_METHOD").is_some()
+fn cgi_request(env: &HashMap<String, String>) -> bool {
+    env.contains_key("REQUEST_METHOD")
 }
 
 #[cfg(test)]
@@ -382,11 +395,16 @@ mod tests {
             "http://169.254.169.254/latest/meta-data",
         ] {
             assert!(
-                check_url(DestinationPolicy::PublicOnly, url).is_err(),
+                check_url(DestinationPolicy::PublicOnly, &PinnedProxyAddrs::new(), url).is_err(),
                 "{url} should be refused"
             );
         }
-        assert!(check_url(DestinationPolicy::PublicOnly, "https://example.com/").is_ok());
+        assert!(check_url(
+            DestinationPolicy::PublicOnly,
+            &PinnedProxyAddrs::new(),
+            "https://example.com/"
+        )
+        .is_ok());
     }
 
     #[test]
@@ -394,19 +412,32 @@ mod tests {
         let _lock = env_lock();
         {
             let _env = ProxyEnv::isolate(&[("HTTP_PROXY", "http://user:secret@localhost:9")]);
-            let pins = proxy_pins();
+            let pins = resolve_proxy_pins();
             let addrs = pins.get("localhost").expect("localhost should be pinned");
             assert!(addrs
                 .iter()
                 .any(|addr| addr.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST)));
             assert!(addrs.iter().all(|addr| is_blocked(addr.ip())));
-            assert!(check_url(DestinationPolicy::PublicOnly, "http://localhost/secret").is_err());
-            assert!(check_url(DestinationPolicy::PublicOnly, "https://example.com/").is_ok());
+            assert!(check_url(
+                DestinationPolicy::PublicOnly,
+                &pins,
+                "http://localhost/secret"
+            )
+            .is_err());
+            assert!(
+                check_url(DestinationPolicy::PublicOnly, &pins, "https://example.com/").is_ok()
+            );
         }
         {
             let _env = ProxyEnv::isolate(&[("HTTP_PROXY", "http://127.0.0.1:9")]);
-            assert!(proxy_pins().is_empty());
-            assert!(check_url(DestinationPolicy::PublicOnly, "http://localhost/secret").is_ok());
+            let pins = resolve_proxy_pins();
+            assert!(pins.is_empty());
+            assert!(check_url(
+                DestinationPolicy::PublicOnly,
+                &pins,
+                "http://localhost/secret"
+            )
+            .is_ok());
         }
     }
 
@@ -420,7 +451,7 @@ mod tests {
                 ("http_proxy", "http://localhost:8"),
             ]);
             assert!(
-                proxy_pins().is_empty(),
+                resolve_proxy_pins().is_empty(),
                 "CGI ignores HTTP_PROXY and http_proxy"
             );
         }
@@ -429,23 +460,23 @@ mod tests {
                 ("REQUEST_METHOD", "GET"),
                 ("HTTPS_PROXY", "http://localhost:9"),
             ]);
-            assert!(proxy_pins().contains_key("localhost"));
+            assert!(resolve_proxy_pins().contains_key("localhost"));
         }
         {
             let _env = ProxyEnv::isolate(&[
                 ("ALL_PROXY", "http://127.0.0.1:9"),
                 ("http_proxy", "http://localhost:9"),
             ]);
-            assert!(proxy_pins().contains_key("localhost"));
+            assert!(resolve_proxy_pins().contains_key("localhost"));
         }
         {
             let _env = ProxyEnv::isolate(&[("ALL_PROXY", "http://localhost:9")]);
-            assert!(proxy_pins().contains_key("localhost"));
+            assert!(resolve_proxy_pins().contains_key("localhost"));
         }
         {
             let _env = ProxyEnv::isolate(&[("ALL_PROXY", "socks5://localhost:1080")]);
             assert!(
-                proxy_pins().is_empty(),
+                resolve_proxy_pins().is_empty(),
                 "socks proxies are not used without the socks feature"
             );
         }
@@ -495,7 +526,7 @@ mod tests {
 
         let _lock = env_lock();
         let _env = ProxyEnv::isolate(&[("HTTP_PROXY", &format!("http://localhost:{port}"))]);
-        let client = build_client(DestinationPolicy::PublicOnly);
+        let (client, _pins) = build_client(DestinationPolicy::PublicOnly);
         let err = client
             .get("http://example.com/from-proxy")
             .send()
@@ -550,14 +581,18 @@ mod tests {
         let _lock = env_lock();
         let proxy_url = format!("http://{proxy_host}:{port}");
         let _env = ProxyEnv::isolate(&[(env_key, proxy_url.as_str())]);
+        let (client, pins) = build_client(DestinationPolicy::PublicOnly);
         if proxy_host == "localhost" {
-            let refused = check_url(DestinationPolicy::PublicOnly, "http://localhost/secret");
+            let refused = check_url(
+                DestinationPolicy::PublicOnly,
+                &pins,
+                "http://localhost/secret",
+            );
             assert!(
                 refused.is_err(),
                 "{env_key} must not make localhost a destination"
             );
         }
-        let client = build_client(DestinationPolicy::PublicOnly);
         let response = client
             .get("http://example.com/from-proxy")
             .send()
