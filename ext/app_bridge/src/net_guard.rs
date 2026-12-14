@@ -9,7 +9,7 @@
 //! resolver's addresses are pinned ahead of the destination guard. The guard
 //! still refuses that name when it is the request or a redirect target.
 
-use reqwest::blocking::Client;
+use reqwest::blocking::{Client, ClientBuilder};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::{redirect, Url};
 use std::cell::Cell;
@@ -60,18 +60,35 @@ fn build_public_client() -> (Client, Arc<PinnedProxyAddrs>) {
         if snapshot_proxy_env() != snapshot {
             continue;
         }
-        let redirect_pins = Arc::clone(&pins);
-        let mut builder = Client::builder()
-            .dns_resolver(Arc::new(GuardedResolver))
-            .redirect(redirect::Policy::custom(move |attempt| {
-                guarded_redirect(attempt, &redirect_pins)
-            }));
-        for (host, addrs) in pins.iter() {
-            builder = builder.resolve_to_addrs(host, addrs);
-        }
+        let builder =
+            install_destination_guard(Client::builder(), DestinationPolicy::PublicOnly, &pins);
         let client = builder.build().expect("failed to build HTTP client");
         return (client, pins);
     }
+}
+
+/// Applies the public-destination guard to a client that also carries extra
+/// TLS material. `Unrestricted` leaves the builder unchanged. The pin map is
+/// the one captured with the process client, so the proxy dial and URL checks
+/// agree.
+pub(crate) fn install_destination_guard(
+    mut builder: ClientBuilder,
+    policy: DestinationPolicy,
+    pins: &Arc<PinnedProxyAddrs>,
+) -> ClientBuilder {
+    if policy != DestinationPolicy::PublicOnly {
+        return builder;
+    }
+    let redirect_pins = Arc::clone(pins);
+    builder = builder
+        .dns_resolver(Arc::new(GuardedResolver))
+        .redirect(redirect::Policy::custom(move |attempt| {
+            guarded_redirect(attempt, &redirect_pins)
+        }));
+    for (host, addrs) in pins.iter() {
+        builder = builder.resolve_to_addrs(host, addrs);
+    }
+    builder
 }
 
 /// Refuses URLs whose host is an IP literal in a blocked range, or a proxy

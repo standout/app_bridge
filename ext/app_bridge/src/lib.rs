@@ -5,6 +5,7 @@ mod error_mapping;
 mod file_ops;
 mod net_guard;
 mod request_builder;
+mod tls_client;
 mod types;
 
 mod wrappers;

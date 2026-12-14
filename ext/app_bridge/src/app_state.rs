@@ -1,6 +1,7 @@
 use crate::component::v4::standout::app::http::Request;
 use crate::component::{v3, v4, v4_1, v5, v6};
 use crate::net_guard::{build_client, DestinationPolicy, PinnedProxyAddrs};
+use crate::tls_client;
 use reqwest::blocking::Client;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -14,6 +15,7 @@ pub struct AppState {
     pub client: Arc<Mutex<Client>>,
     pub destination_policy: DestinationPolicy,
     pub pinned_proxy_hosts: Arc<PinnedProxyAddrs>,
+    tls_client: Option<Arc<Mutex<Client>>>,
     pub request_list: HashMap<u32, Request>,
     pub request_body_bytes: HashMap<u32, Vec<u8>>,
     pub next_request_id: u32,
@@ -29,6 +31,7 @@ impl AppState {
             client: Arc::new(Mutex::new(client)),
             destination_policy: DestinationPolicy::PublicOnly,
             pinned_proxy_hosts,
+            tls_client: None,
             request_list: HashMap::new(),
             request_body_bytes: HashMap::new(),
             next_request_id: 0,
@@ -42,7 +45,34 @@ impl AppState {
         self.client = Arc::new(Mutex::new(client));
         self.pinned_proxy_hosts = pinned_proxy_hosts;
         self.destination_policy = policy;
+        self.tls_client = None;
         self
+    }
+
+    pub fn http_client(&self) -> Arc<Mutex<Client>> {
+        self.tls_client
+            .clone()
+            .unwrap_or_else(|| self.client.clone())
+    }
+
+    /// Configure a connection-scoped HTTP client from serialized connection data.
+    /// Clears any previous identity when the payload has no TLS material.
+    /// The new client uses the same destination guard and proxy pins as the
+    /// default client.
+    pub fn apply_connection_tls(&mut self, serialized_data: &str) -> Result<(), String> {
+        match tls_client::guarded_client_from_serialized_data(
+            serialized_data,
+            self.destination_policy,
+            &self.pinned_proxy_hosts,
+        )? {
+            Some(client) => self.tls_client = Some(Arc::new(Mutex::new(client))),
+            None => self.tls_client = None,
+        }
+        Ok(())
+    }
+
+    pub fn clear_connection_tls(&mut self) {
+        self.tls_client = None;
     }
 }
 
