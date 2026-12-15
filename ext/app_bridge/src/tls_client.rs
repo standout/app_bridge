@@ -439,3 +439,7 @@ gxuqrBZ9sE9poJiXVtpNZKwgRspqerGFhp8XQL5DBhcI\n\
             .is_some());
     }
 }
+
+#[cfg(test)]
+#[path = "hostile_pkcs12_tests.rs"]
+mod hostile_pkcs12_tests;
