@@ -11,6 +11,7 @@ module AppBridge
   class ConnectionConfigError < Error; end
   class TimeoutError < Error; end
   class TooManyEventsError < Error; end
+  class EventTooLargeError < Error; end
   class StoreTooLargeError < Error; end
   class ActionResponseTooLargeError < Error; end
   class InternalError < Error; end
