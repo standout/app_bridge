@@ -7,6 +7,9 @@ mod request_builder;
 mod tls_client;
 mod types;
 
+#[cfg(test)]
+mod tls_handshake_memory;
+
 mod wrappers;
 use wrappers::connection::RConnection;
 use wrappers::trigger_context::RTriggerContext;
