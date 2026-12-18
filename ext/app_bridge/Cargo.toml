@@ -15,13 +15,13 @@ magnus = { version = "0.8.2" }
 wasmtime = "50.0.1"
 wasmtime-wasi = "50.0.1"
 wasmtime-wasi-io = "50.0.1"
-reqwest = { version = "0.12", features = ["blocking", "json", "native-tls-vendored"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "charset", "http2", "macos-system-configuration", "rustls-tls-native-roots"] }
 base64 = "0.22"
 infer = "0.16"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 rustls-webpki = "0.103.13"
-openssl-src = "300.5.5"
+p12-keystore = "0.4.3"
 
 [dev-dependencies]
 httpmock = "0.8.2"

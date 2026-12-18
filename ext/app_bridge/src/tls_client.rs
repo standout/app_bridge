@@ -11,6 +11,7 @@
 //! (Integrationer), not here. Only `serialized-data.tls` is read.
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use p12_keystore::{KeyStore, Pkcs12ImportPolicy};
 use reqwest::blocking::Client;
 use reqwest::{Certificate, Identity};
 use serde_json::Value;
@@ -122,7 +123,7 @@ fn identity_from_object(
             .get(CLIENT_P12_PASSWORD)
             .and_then(Value::as_str)
             .unwrap_or("");
-        return Identity::from_pkcs12_der(&der, password)
+        return identity_from_pkcs12(&der, password)
             .map(Some)
             .map_err(|err| format!("Invalid client_p12 PKCS#12 identity: {err}"));
     }
@@ -150,11 +151,39 @@ fn identity_from_object(
                     "encrypted PEM private key; platform must decrypt before WASM".to_string(),
                 );
             }
-            Identity::from_pkcs8_pem(&cert, &key)
+            let mut pem = cert;
+            pem.push(b'\n');
+            pem.extend_from_slice(&key);
+            Identity::from_pem(&pem)
                 .map(Some)
                 .map_err(|err| format!("Invalid client_cert/client_key PEM identity: {err}"))
         }
     }
+}
+
+fn identity_from_pkcs12(der: &[u8], password: &str) -> Result<Identity, String> {
+    let keystore = KeyStore::from_pkcs12(der, password, Pkcs12ImportPolicy::Strict)
+        .map_err(|err| err.to_string())?;
+    let (_, chain) = keystore
+        .private_key_chain()
+        .ok_or_else(|| "no private key with a matching certificate".to_string())?;
+
+    let mut pem = pem_block("PRIVATE KEY", chain.key().as_der());
+    for cert in chain.certs() {
+        pem.push_str(&pem_block("CERTIFICATE", cert.as_der()));
+    }
+    Identity::from_pem(pem.as_bytes()).map_err(|err| err.to_string())
+}
+
+fn pem_block(label: &str, der: &[u8]) -> String {
+    let encoded = BASE64.encode(der);
+    let mut pem = format!("-----BEGIN {label}-----\n");
+    for line in encoded.as_bytes().chunks(64) {
+        pem.push_str(std::str::from_utf8(line).expect("base64 is ASCII"));
+        pem.push('\n');
+    }
+    pem.push_str(&format!("-----END {label}-----\n"));
+    pem
 }
 
 fn pem_is_encrypted(pem: &[u8]) -> bool {
