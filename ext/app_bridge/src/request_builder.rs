@@ -498,6 +498,120 @@ mod tests {
         assert!(err.contains("client_cert"), "{err}");
     }
 
+    /// One guest buffer must not become a host copy for every builder handle
+    /// the guest still holds. `BODY` matches the connector fixture.
+    const BODY: usize = 256 * 1024;
+
+    fn assert_host_growth_is_bounded(label: &str) {
+        let peak = crate::body_retention_alloc::peak_growth();
+        let held = crate::body_retention_alloc::current_growth();
+        let limit = BODY * 3;
+        assert!(
+            peak < limit,
+            "{label}: host allocated {peak} extra bytes while one {BODY}-byte body was reused across builder handles (limit {limit})"
+        );
+        assert!(
+            held < limit,
+            "{label}: host still holds {held} extra bytes after the builder calls (limit {limit})"
+        );
+    }
+
+    #[test]
+    fn retained_request_bodies_are_not_copied_when_builder_handles_are_kept() {
+        use crate::component::v4::standout::app::http::HostRequestBuilder as V4Builder;
+        use crate::component::v4::standout::app::http::Method as V4Method;
+        use crate::component::v6::standout::app::http::HostRequestBuilder as V6Builder;
+        use crate::component::v6::standout::app::http::Method as V6Method;
+        use wasmtime::component::Resource;
+
+        let bytes = vec![0x5Au8; BODY];
+        let text = "y".repeat(BODY);
+
+        let mut state = AppState::default();
+        let origin = V6Builder::new(&mut state);
+        let with_bytes = V6Builder::body_bytes(&mut state, Resource::new_own(origin.rep()), bytes);
+        crate::body_retention_alloc::reset_growth();
+        let mut rep = with_bytes.rep();
+        for index in 0..8 {
+            let next = V6Builder::header(
+                &mut state,
+                Resource::new_own(rep),
+                "X-Keep".into(),
+                index.to_string(),
+            );
+            rep = next.rep();
+        }
+        rep = V6Builder::method(&mut state, Resource::new_own(rep), V6Method::Post).rep();
+        rep = V6Builder::url(
+            &mut state,
+            Resource::new_own(rep),
+            "http://127.0.0.1/not-sent".into(),
+        )
+        .rep();
+        let _ = V6Builder::headers(
+            &mut state,
+            Resource::new_own(rep),
+            vec![("X-Many".into(), "1".into())],
+        );
+        assert_host_growth_is_bounded("v6 binary body");
+
+        let mut state = AppState::default();
+        let origin = V6Builder::new(&mut state);
+        let with_text = V6Builder::body(&mut state, Resource::new_own(origin.rep()), text.clone());
+        crate::body_retention_alloc::reset_growth();
+        let mut rep = with_text.rep();
+        for index in 0..8 {
+            let next = V6Builder::header(
+                &mut state,
+                Resource::new_own(rep),
+                "X-Str".into(),
+                index.to_string(),
+            );
+            rep = next.rep();
+        }
+        rep = V6Builder::method(&mut state, Resource::new_own(rep), V6Method::Put).rep();
+        rep = V6Builder::url(
+            &mut state,
+            Resource::new_own(rep),
+            "http://127.0.0.1/not-sent-2".into(),
+        )
+        .rep();
+        let _ = V6Builder::headers(
+            &mut state,
+            Resource::new_own(rep),
+            vec![("X-Str-Many".into(), "1".into())],
+        );
+        assert_host_growth_is_bounded("v6 string body");
+
+        let mut state = AppState::default();
+        let origin = V4Builder::new(&mut state);
+        let with_text = V4Builder::body(&mut state, Resource::new_own(origin.rep()), text);
+        crate::body_retention_alloc::reset_growth();
+        let mut rep = with_text.rep();
+        for index in 0..8 {
+            let next = V4Builder::header(
+                &mut state,
+                Resource::new_own(rep),
+                "X-V4".into(),
+                index.to_string(),
+            );
+            rep = next.rep();
+        }
+        rep = V4Builder::method(&mut state, Resource::new_own(rep), V4Method::Post).rep();
+        rep = V4Builder::url(
+            &mut state,
+            Resource::new_own(rep),
+            "http://127.0.0.1/not-sent-v4".into(),
+        )
+        .rep();
+        let _ = V4Builder::headers(
+            &mut state,
+            Resource::new_own(rep),
+            vec![("X-V4-Many".into(), "1".into())],
+        );
+        assert_host_growth_is_bounded("v4 string body");
+    }
+
     #[test]
     fn sends_http_after_applying_pem_identity() {
         use v4::standout::app::http::HostRequestBuilder;
