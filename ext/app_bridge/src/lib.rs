@@ -1,4 +1,74 @@
 use magnus::{function, method, prelude::*, Error, RObject, Ruby, Value};
+
+#[cfg(test)]
+pub(crate) mod body_retention_alloc {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub struct Tracking;
+
+    static CURRENT: AtomicUsize = AtomicUsize::new(0);
+    static PEAK: AtomicUsize = AtomicUsize::new(0);
+    static BASELINE: AtomicUsize = AtomicUsize::new(0);
+
+    fn note_alloc(size: usize) {
+        let now = CURRENT.fetch_add(size, Ordering::Relaxed) + size;
+        PEAK.fetch_max(now, Ordering::Relaxed);
+    }
+
+    fn note_free(size: usize) {
+        CURRENT.fetch_sub(size, Ordering::Relaxed);
+    }
+
+    unsafe impl GlobalAlloc for Tracking {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let ptr = unsafe { System.alloc(layout) };
+            if !ptr.is_null() {
+                note_alloc(layout.size());
+            }
+            ptr
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            note_free(layout.size());
+            unsafe { System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
+            if !new_ptr.is_null() {
+                if new_size > layout.size() {
+                    note_alloc(new_size - layout.size());
+                } else {
+                    note_free(layout.size() - new_size);
+                }
+            }
+            new_ptr
+        }
+    }
+
+    pub fn reset_growth() {
+        let now = CURRENT.load(Ordering::Relaxed);
+        BASELINE.store(now, Ordering::Relaxed);
+        PEAK.store(now, Ordering::Relaxed);
+    }
+
+    pub fn peak_growth() -> usize {
+        PEAK.load(Ordering::Relaxed)
+            .saturating_sub(BASELINE.load(Ordering::Relaxed))
+    }
+
+    pub fn current_growth() -> usize {
+        CURRENT
+            .load(Ordering::Relaxed)
+            .saturating_sub(BASELINE.load(Ordering::Relaxed))
+    }
+}
+
+#[cfg(test)]
+#[global_allocator]
+static BODY_RETENTION_ALLOC: body_retention_alloc::Tracking = body_retention_alloc::Tracking;
+
 mod app_state;
 mod component;
 mod error_mapping;

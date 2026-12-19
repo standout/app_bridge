@@ -463,3 +463,140 @@ fn apply_connection_tls(
 fn clear_connection_tls(store: &mut Store<AppState>) {
     store.data_mut().clear_connection_tls();
 }
+
+#[cfg(test)]
+mod retained_body_tests {
+    use super::{MutRApp, RApp};
+    use crate::component::{app, build_engine, build_linker, build_store};
+    use crate::types::{ActionContext, Connection, TriggerContext};
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    const BODY: usize = 256 * 1024;
+
+    fn build_connector() -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/body_retention_connector");
+        let status = Command::new("cargo")
+            .args(["build", "--release", "--target", "wasm32-wasip2"])
+            .current_dir(&dir)
+            .env_remove("CARGO_TARGET_DIR")
+            .status()
+            .expect("spawn connector build");
+        assert!(status.success(), "connector build failed");
+        dir.join("target/wasm32-wasip2/release/body_retention_connector.wasm")
+    }
+
+    fn connection() -> Connection {
+        Connection {
+            id: "connection".into(),
+            name: "connection".into(),
+            serialized_data: "{}".into(),
+        }
+    }
+
+    fn action_context() -> ActionContext {
+        ActionContext {
+            action_id: "retain-bodies".into(),
+            connection: connection(),
+            serialized_input: "{}".into(),
+            reference_object: None,
+        }
+    }
+
+    fn trigger_context() -> TriggerContext {
+        TriggerContext {
+            trigger_id: "retain-bodies".into(),
+            connection: connection(),
+            store: String::new(),
+            serialized_input: "{}".into(),
+        }
+    }
+
+    fn load_app() -> MutRApp {
+        let wasm = build_connector();
+        let engine = build_engine();
+        let linker = build_linker(&engine).expect("linker");
+        let mut store = build_store(&engine, None);
+        let instance = app(
+            wasm.to_string_lossy().into_owned(),
+            engine,
+            &mut store,
+            linker,
+        )
+        .expect("instantiate connector");
+        MutRApp(RefCell::new(RApp {
+            component_path: wasm.to_string_lossy().into_owned(),
+            instance: RefCell::new(Some(instance)),
+            store: RefCell::new(Some(store)),
+        }))
+    }
+
+    fn assert_bounded(label: &str) {
+        let peak = crate::body_retention_alloc::peak_growth();
+        let held = crate::body_retention_alloc::current_growth();
+        // One binary body and one string body, each stored once, with slack
+        // for the lift into the host. Eight retained handles would be far above this.
+        let limit = BODY * 6;
+        assert!(
+            peak < limit,
+            "{label}: host allocated {peak} extra bytes for one {BODY}-byte binary body and one {BODY}-byte string body retained on many builder handles (limit {limit})"
+        );
+        assert!(
+            held < limit,
+            "{label}: after the call returned, the reused host store still held {held} extra bytes (limit {limit})"
+        );
+    }
+
+    #[test]
+    fn retained_request_bodies_do_not_accumulate_in_the_reused_store() {
+        let loaded = load_app();
+
+        crate::body_retention_alloc::reset_growth();
+        loaded
+            .execute_action(action_context())
+            .expect("connector execute should finish");
+        assert_bounded("execute");
+
+        crate::body_retention_alloc::reset_growth();
+        loaded
+            .fetch_events(trigger_context())
+            .expect("connector fetch should finish");
+        assert_bounded("fetch");
+
+        let binding = loaded.0.borrow();
+        let mut instance = binding.instance.borrow_mut();
+        let mut store = binding.store.borrow_mut();
+        let (Some(instance), Some(store)) = (&mut *instance, &mut *store) else {
+            panic!("connector was not kept on the host store");
+        };
+
+        crate::body_retention_alloc::reset_growth();
+        instance
+            .call_action_input_schema(store, &action_context())
+            .expect("schema call")
+            .expect("schema result");
+        assert_bounded("action input schema");
+
+        crate::body_retention_alloc::reset_growth();
+        instance
+            .call_action_output_schema(store, &action_context())
+            .expect("schema call")
+            .expect("schema result");
+        assert_bounded("action output schema");
+
+        crate::body_retention_alloc::reset_growth();
+        instance
+            .call_trigger_input_schema(store, &trigger_context())
+            .expect("schema call")
+            .expect("schema result");
+        assert_bounded("trigger input schema");
+
+        crate::body_retention_alloc::reset_growth();
+        instance
+            .call_trigger_output_schema(store, &trigger_context())
+            .expect("schema call")
+            .expect("schema result");
+        assert_bounded("trigger output schema");
+    }
+}
