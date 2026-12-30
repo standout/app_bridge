@@ -88,15 +88,15 @@ module AppBridge
     end
 
     def validate_store_size!(store)
-      return if store.size <= 64 * 1024
+      return if store.size <= 128 * 1024
 
-      raise StoreTooLargeError, "Store size exceeds 64 kB limit"
+      raise StoreTooLargeError, "Store size exceeds 128 kB limit"
     end
 
     def validate_action_response_size!(serialized_output)
-      return if serialized_output.size <= 64 * 1024
+      return if serialized_output.size <= 128 * 1024
 
-      raise ActionResponseTooLargeError, "Action response size exceeds 64 kB limit"
+      raise ActionResponseTooLargeError, "Action response size exceeds 128 kB limit"
     end
 
     def request_action_with_timeout(context)
