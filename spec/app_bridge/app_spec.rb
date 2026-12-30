@@ -109,8 +109,8 @@ RSpec.describe AppBridge::App do
           allow(app).to receive(:_rust_fetch_events).and_return(response)
         end
 
-        context "when response store is 64 kilobytes" do
-          let(:store) { "a" * 64 * 1024 }
+        context "when response store is 128 kilobytes" do
+          let(:store) { "a" * 128 * 1024 }
 
           it "does not raise an error" do
             expect { app.fetch_events(context) }
@@ -118,12 +118,12 @@ RSpec.describe AppBridge::App do
           end
         end
 
-        context "when response store is 1 byte over 64 kilobytes" do
-          let(:store) { "a" * ((64 * 1024) + 1) }
+        context "when response store is 1 byte over 128 kilobytes" do
+          let(:store) { "a" * ((128 * 1024) + 1) }
 
           it "raises a StoreTooLargeError" do
             expect { app.fetch_events(context) }
-              .to raise_error(AppBridge::StoreTooLargeError, /Store size exceeds 64 kB limit/)
+              .to raise_error(AppBridge::StoreTooLargeError, /Store size exceeds 128 kB limit/)
           end
         end
       end
@@ -436,20 +436,20 @@ RSpec.describe AppBridge::App do
           AppBridge::ActionContext.new("http-get", connection, JSON.generate({ url: "https://httpbin.org/get" }))
         end
 
-        it "raises ActionResponseTooLargeError when response exceeds 64 kB" do
+        it "raises ActionResponseTooLargeError when response exceeds 128 kB" do
           # Mock the action to return a response that's too large
           allow(app).to receive(:_rust_execute_action).and_return(
-            AppBridge::ActionResponse.new("a" * ((64 * 1024) + 1))
+            AppBridge::ActionResponse.new("a" * ((128 * 1024) + 1))
           )
 
           expect { app.execute_action(context) }
-            .to raise_error(AppBridge::ActionResponseTooLargeError, /Action response size exceeds 64 kB limit/)
+            .to raise_error(AppBridge::ActionResponseTooLargeError, /Action response size exceeds 128 kB limit/)
         end
 
-        it "does not raise error when response is exactly 64 kB" do
-          # Mock the action to return a response that's exactly 64 kB
+        it "does not raise error when response is exactly 128 kB" do
+          # Mock the action to return a response that's exactly 128 kB
           allow(app).to receive(:_rust_execute_action).and_return(
-            AppBridge::ActionResponse.new("a" * (64 * 1024))
+            AppBridge::ActionResponse.new("a" * (128 * 1024))
           )
 
           expect { app.execute_action(context) }
